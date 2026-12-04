@@ -57,15 +57,14 @@ IaC repo 都在 GitHub org `mouriya-devops`，本地 checkout 都在 `/Users/mou
 - 可以做非机密调查，写 app 的运行契约，在 IaC repo 开 issue 并双向链接。
 - 不改 IaC 文件，不跑 apply/destroy、IaC playbook 或主机变更操作，不直接改 Proxmox、DNS、网络、存储、根信任或 Komodo 安装。
 
-先用归属判据把工作拆开：app 的 compose、镜像、OpenBao 值、发布归 km 与 workload repo，不开 IaC issue；只有机器、网络、DNS、公网入口、存储、根信任、Komodo 安装、或判据留在 IaC 的 app 才进 IaC issue。issue 按 `writing-issue` 写，至少包括：
+先用归属判据把工作拆开：app 的 compose、镜像、OpenBao 值、发布归 km 与 workload repo，不开 IaC issue；只有机器、网络、DNS、公网入口、存储、根信任、Komodo 安装、或判据留在 IaC 的 app 才进 IaC issue。issue 按 `writing-issue` 的标准 issue 模板写，场景是 `基础设施`。app 一侧的事实这样落位：
 
-- 驱动方：app repo、issue/PR 或用户请求；
-- 服务用途、入站调用方和流量形态、出站依赖；
-- 持久化与备份预期，secret 的用途与来源（不写值）；
-- app 一侧固定的约束及理由、范围外；
-- 尚未决定、阻止实施的事实，以及由谁、凭什么证据决定。
+- 驱动方（app repo、issue/PR 或用户请求）和服务用途写进原始意图；
+- app 现在跑不起来或缺什么的经过写进现场；
+- 入站调用方和流量形态、出站依赖、持久化与备份预期、secret 的用途与来源（不写值）、已知的 app 监听口、health 接口和已有资源身份写进上下文的 Anchors 与预期结果；
+- app 一侧固定的约束及理由写进预期结果，范围外写进范围边界。
 
-没有外部硬约束或现行声明证据时，不替 IaC repo 指定 VMID、hostname、端口、NetBird ACL 或存储布局；已知的 app 监听口、health 接口和已有资源身份要写清。决定之后把 body 改成可执行契约。
+阻止实施的事实在写作期查清，不留未决项。没有外部硬约束或现行声明证据时，不替 IaC repo 指定 VMID、hostname、端口、NetBird ACL 或存储布局：这些是 IaC repo 的实现细节，结果写成性质（「app 经 `<域名>` 可达」），不写取值。
 
 `iac:deploy` label 会被 github-agent-router 自动派给 IaC repo 里的 agent 执行。只给可直接执行的基础设施工作加这个 label；只想记录、讨论或暂不执行的 issue 不加。
 
