@@ -17,6 +17,7 @@ fork-upstream-sync
 frontend-review
 gh-attachment
 gh-contract
+headless-auth
 homelab-trading
 iac-projects
 image-share
