@@ -125,7 +125,7 @@ const parseFrontmatterOf = (text: string): Parsed<Record<string, unknown>> => {
 
 const ALLOWED_KEYS: Readonly<Record<Origin, readonly string[]>> = {
   shared: ["description", "alwaysApply", "paths", "harnesses"],
-  omp: ["name", "description", "alwaysApply", "paths", "condition", "scope", "question"],
+  omp: ["name", "description", "alwaysApply", "paths", "condition", "scope", "question", "agents"],
   claude: ["description", "alwaysApply", "paths"],
   agy: ["description", "alwaysApply", "paths"],
 };
