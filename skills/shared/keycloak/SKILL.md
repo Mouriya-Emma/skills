@@ -19,7 +19,7 @@ The placement guide is VM 180 `vctcn-app1`, public/admin URL `https://keycloak.2
 
 | Realm | Purpose / selection |
 |---|---|
-| `moat` | Human SSO clients (OpenCloud's public client `web`, Paseo, plus the retained clients of retired Mattermost and Forgejo), the `moat-platform` confidential/service-account client used for Standard Token Exchange, and the `openbao-*` confidential service-account clients (`client_credentials`, custom audience `openbao`) for OpenBao `jwt-keycloak/`. For headless/non-interactive application integration contracts, read `../headless-auth/SKILL.md`. |
+| `moat` | Human SSO clients (OpenCloud's public client `web`, Paseo, plus the retained clients of retired Mattermost and Forgejo), the `moat-platform` confidential/service-account client used for Standard Token Exchange, the `openbao-*` confidential service-account clients (`client_credentials`, custom audience `openbao`) for OpenBao `jwt-keycloak/`, and the `silo-*` ones (custom audience `silo`) for Silo S3 STS `AssumeRoleWithWebIdentity`. For headless/non-interactive application integration contracts, read `../headless-auth/SKILL.md`. |
 | `registry` | Machine authentication for `registry.237575.xyz` and `sa-registry`; keep separate from human login. |
 | `master` | Admin authentication only; do not create application clients here. Its two admins are declared in `apps/vctcn-app1/main.tf`: `mouriya` (the operator) and `riri-agent` (agents and automation). |
 
