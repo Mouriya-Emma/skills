@@ -57,7 +57,7 @@ IaC repo 都在 GitHub org `mouriya-devops`，本地 checkout 都在 `/Users/mou
 - 可以做非机密调查，写 app 的运行契约，在 IaC repo 开 issue 并双向链接。
 - 不改 IaC 文件，不跑 apply/destroy、IaC playbook 或主机变更操作，不直接改 Proxmox、DNS、网络、存储、根信任或 Komodo 安装。
 
-先用归属判据把工作拆开：app 的 compose、镜像、OpenBao 值、发布归 km 与 workload repo，不开 IaC issue；只有机器、网络、DNS、公网入口、存储、根信任、Komodo 安装、或判据留在 IaC 的 app 才进 IaC issue。issue 按 `writing-issue` 的标准 issue 模板写，场景是 `基础设施`。app 一侧的事实这样落位：
+先用归属判据把工作拆开：app 的 compose、镜像、OpenBao 值、发布归 km 与 workload repo，不开 IaC issue；只有机器、网络、DNS、公网入口、存储、根信任、Komodo 安装、或判据留在 IaC 的 app 才进 IaC issue。issue 按 `writing-issue` 写，模板用 `ghc template --scene 基础设施`。app 一侧的事实这样落位：
 
 - 驱动方（app repo、issue/PR 或用户请求）和服务用途写进原始意图；
 - app 现在跑不起来或缺什么的经过写进现场；
