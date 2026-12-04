@@ -19,7 +19,7 @@ The placement guide is VM 180 `vctcn-app1`, public/admin URL `https://keycloak.2
 
 | Realm | Purpose / selection |
 |---|---|
-| `moat` | Human SSO clients: OpenCloud's public client `web`, plus the retained clients of the retired Mattermost and Forgejo, and the `moat-platform` confidential/service-account client used for Standard Token Exchange. Use for human-facing apps unless current IaC specifies otherwise. |
+| `moat` | Human SSO clients (OpenCloud's public client `web`, Paseo, plus the retained clients of retired Mattermost and Forgejo), the `moat-platform` confidential/service-account client used for Standard Token Exchange, and the `openbao-*` confidential service-account clients (`client_credentials`, custom audience `openbao`) for OpenBao `jwt-keycloak/`. For headless/non-interactive application integration contracts, read `../headless-auth/SKILL.md`. |
 | `registry` | Machine authentication for `registry.237575.xyz` and `sa-registry`; keep separate from human login. |
 | `master` | Admin authentication only; do not create application clients here. Its two admins are declared in `apps/vctcn-app1/main.tf`: `mouriya` (the operator) and `riri-agent` (agents and automation). |
 
@@ -50,7 +50,7 @@ KC_TOKEN=$(KC_HELPER=<skill-dir>/token.sh bao-exec run --path kv/mouriya-devops/
   printf %s "$KC_TOKEN"')
 ```
 
-Never put the password in the agent's own shell: no `export KC_ADMIN_PASSWORD=…` outside `bao-exec`, and no printing of the token or the password. `bao-exec` needs the workstation identity (`BAO_ADDR`, `BAO_EXEC_AUTH`, `~/.config/bao-exec/{role_id,secret_id}`). If the read fails, investigate the integration gap rather than asking the user to paste secrets or run the command for you.
+Never put the password in the agent's own shell: no `export KC_ADMIN_PASSWORD=…` outside `bao-exec`, and no printing of the token or the password. `bao-exec` needs the workstation identity (`BAO_ADDR`, `BAO_EXEC_AUTH=keycloak`, `BAO_KC_TOKEN_URL`, `BAO_EXEC_ROLE=workstation-macmini`, `~/.config/bao-exec/{client_id,client_secret}`). If the read fails, investigate the integration gap rather than asking the user to paste secrets or run the command for you.
 
 | Variable | Contract |
 |---|---|
