@@ -1,7 +1,7 @@
 ---
 name: no-e2e-on-low-tier-subagents
 description: "Never hand e2e/acceptance runs in real omp or the sandbox to task:low subagents"
-condition: ["\"agent\"\\s*:\\s*\"task:low\"[\\s\\S]{0,4000}?(?:e2e|sandbox|验收|exec_command|omp --model|PTY)", "(?:e2e|sandbox|验收|exec_command|omp --model|PTY)[\\s\\S]{0,4000}?\"agent\"\\s*:\\s*\"task:low\""]
+condition: ["\"agent\"\\s*:\\s*\"task:low\"[\\s\\S]{0,4000}?(?<!\\b(?:no|not|without|non|never|avoid|skip)\\b[\\w/\\s,-]{0,24})(?<!(?:无|非|不做|不跑|不用|不含|不涉及|避免|跳过)[\\w/\\s,-]{0,12})(?:\\be2e\\b|\\bsandbox\\b|验收|\\bexec_command\\b|omp --model|\\bPTY\\b)", "(?<!\\b(?:no|not|without|non|never|avoid|skip)\\b[\\w/\\s,-]{0,24})(?<!(?:无|非|不做|不跑|不用|不含|不涉及|避免|跳过)[\\w/\\s,-]{0,12})(?:\\be2e\\b|\\bsandbox\\b|验收|\\bexec_command\\b|omp --model|\\bPTY\\b)[\\s\\S]{0,4000}?\"agent\"\\s*:\\s*\"task:low\""]
 scope: "tool:task"
 ---
 
