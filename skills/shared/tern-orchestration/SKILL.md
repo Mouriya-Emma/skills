@@ -1,148 +1,177 @@
 ---
 name: tern-orchestration
 description: >-
-  Use Tern sessions and panes to orchestrate work across DIFFERENT agent harnesses
-  or external interactive CLIs (e.g., launching Codex from omp, or Claude Code /
-  Gemini CLI from another harness) and collect their results back.
-  ONLY for cross-harness orchestration: NEVER use this inside a single harness
-  for tasks its own subagents or swarm can run natively. For Tern GUI testing,
-  headless `tern serve`, or `shot` screenshot evidence, use the `tern` skill instead.
+  Use Tern's session daemon CLI to orchestrate work across DIFFERENT agent harnesses
+  or external CLIs (e.g., launching Codex, Claude Code, Gemini CLI, or one-off omp
+  sessions from another harness), wait reliably with `tern wait --until exit`,
+  `tern events`, `scripts/tern-watch-pane.sh`, or `scripts/raft-wake-on-idle.sh`,
+  and collect structured results back. ONLY for cross-harness orchestration: NEVER
+  use this inside a single harness to replace its own subagents or swarm. When AGY
+  acts as technical lead managing long-running omp teams in Tern, use `tern-omp-lead`.
+  For Tern GUI testing, headless `tern serve`, Luau plugins, CSS, or `shot` evidence,
+  use `tern`.
 ---
 
 # Tern 跨 Harness 编排（Cross-Harness Orchestration）
 
-参照 Orca `orchestration` 思路，用 Tern 的真实窗口会话守护进程（session daemon）跨 harness 启动外部 agent、等待完成并回收结果。
+用 Tern 真实窗口的 session daemon 跨 harness 启动外部 CLI agent、可靠等待完成并回收结果。
 
-## 强边界：何时用、何时严禁用
+## 边界与路由
 
-- **允许使用（仅限跨 harness）：**
-  - 当前在 A harness（如 `omp`、Antigravity、Claude Code），需要调度 **B harness**（如 `codex`、`claude`、`gemini` 或其他独立 CLI agent）执行任务、做独立 review 并拿回结果。
-  - 需要把多个**不同 harness** 放到独立 Tern 窗格/会话中并行执行并汇总结论。
-- **严禁使用（harness 内部禁止）：**
-  - **禁止在当前 harness 内部用 `tern` 再起同款 harness** 来替代原生的 subagent / swarm / 并行工具。
-  - 搜索、读文件、单 harness 内的代码拆分、多角度 review 等，一律留在当前 harness 原生机制内完成。
-- **职责区分：**
-  - 涉及 `tern serve`、`tern ctl --file`、UI 截图采证、Luau 插件或 CSS 热加载，改用 `tern` skill，不走本 skill。
+- **AGY 作为技术负责人在 Tern 中长程领导/看护 `omp` 团队**：直接加载 AGY 专属 skill **`tern-omp-lead`**（内含 AGY+OMP 四模式矩阵、长程治理铁律与 `scripts/tern-omp` 全生命周期控制工具）。
+- **Tern GUI 测试、`tern serve`、`tern ctl --file`、截图/录屏采证、Luau 插件、CSS 热加载与 `tern browser`**：转用 **`tern`** skill。
+- **本 skill 允许范围（仅跨 harness）**：在当前 harness（`omp` / `claude` / `agy` / Raft）中调度**异构外部 CLI**（如 `codex`、`claude`、`gemini`、交互式 REPL 或由非 AGY 宿主拉起的 `omp`），完成并行或独立任务并回收结论。
+- **严禁同构套娃**：禁止在当前 harness 内用 `tern` 再拉起同款 harness 替代原生 subagent / swarm / 并行工具。
 
 ---
 
-## 与 Orca 编排的核心差异
+## 前置条件与隔离规则
 
-Tern 是终端与浏览器复用器，**没有** Orca 的内置 mailbox、`worktree` 管理器或事件自动唤醒（wake）：
+1. **必须连通运行中的真实 Tern session daemon：**
+   无头 `tern serve` 不连 session daemon，无法使用 `ls` / `new` / `inspect` / `process` / `events` / `wait` / `capture`。先用 `tern ls --json` 确认连通，并用 `tern inspect --json` 查看现有窗口与窗格。
+2. **窗口定位：**
+   所有会话命令默认作用于当前 `$TERN_PANE` 所在窗口（否则 `$TERN_WINDOW_KEY`，否则第一个窗口）。多窗口环境下显式传 `--window KEY`（`tern inspect` 会在窗口类型后显示窗口 key，第一个窗口为空串 `--window ""`）。
+3. **只操作自己创建的对象：**
+   `tern new session` 建出的会话默认 `shown: false`，不会切走用户当前窗口。只对自己新建的 `session` / `tab` / `block` 执行 `send`、`close`、`kill`，严禁碰用户原有的窗格。
+4. **代码写隔离：**
+   只读审查/分析可共用 `--cwd`；涉及改文件或并行多写手时，先建独立 `git worktree`，再将绝对路径传给 `--cwd DIR`。
 
-| 能力 | Orca `orchestration` | Tern 编排 |
+---
+
+## 核心原语一：启动与同名 Session 避坑
+
+### 1. Spec 落盘与投递规范（禁止 `"$(cat ...)"` 拼 shell）
+
+- 多行或复杂任务说明一律先用文件工具写入绝对路径（如 `/tmp/tern-orch-<id>.md`），**严禁使用 `<<` heredoc、`<<<` here-string 或 `"$(cat /tmp/spec.md)"` 拼接 shell 参数**（易触发转义损坏、`ARG_MAX` 或粘贴竞态）。
+- 每个 Spec 必须自包含：目标、允许/禁止修改范围、验证要求、输出或落盘路径；若是交互式 `omp` worker，**必须显式禁止调用 `ask` 工具**（或通过 `--tools` 排除），防止弹出交互表单永久阻塞。
+- **优先走 CLI 原生文件参数或短文件路径指令：**
+  - `omp` 交互或单次模式均原生支持 `@/abs/path/spec.md`：
+    ```bash
+    tern new session "omp-task-1" --cwd /abs/path/to/work --keep-open --json -- \
+      omp --no-title @/tmp/tern-orch-spec.md
+    ```
+  - 一次性退出型 CLI（如 `codex exec`、`claude -p`、`omp -p`）传短指令让其读取绝对路径文件：
+    ```bash
+    tern new session "codex-rev-1" --cwd /abs/path/to/work --keep-open --json -- \
+      codex exec "Read and follow /tmp/tern-orch-spec.md completely."
+    ```
+    ```bash
+    tern new tab --cwd /abs/path/to/work --keep-open --json -- \
+      claude -p "Read and follow /tmp/tern-orch-spec.md completely."
+    ```
+- **向已运行的交互式 TUI 投递输入：**
+  通过 `execve` 参数数组调用 `tern send`（避免经 shell 展开），粘贴后停顿 `0.4s` 再发回车；当文件内容超过 `4KB` 时，改为发送“读取并执行 `/abs/path/spec.md`”短指令，避免撑爆 PTY 粘贴缓冲：
+  ```python
+  import subprocess, time
+  subprocess.run(["tern", "send", str(block), "paste", text, "--json"], check=True)
+  time.sleep(0.4)
+  subprocess.run(["tern", "send", str(block), "keys", "Return", "--json"], check=True)
+  ```
+
+### 2. `--keep-open` vs `--end-on-success` 与同名 Session 碰撞
+
+- **`--keep-open`**：程序退出后保留 block 供读取 `capture` 与退出码；编排任务需要事后读终端屏幕时务必加 `--keep-open`（也可事后用 `tern keep-open <BLOCK> on|off` 切换）。
+- **`--end-on-success`**：仅当程序以退出码 `0` 结束时自动关闭整个 session（非零退出码保留 block 供排障），适用于结果已约定写盘且无需事后读屏的退出型任务。
+- **同名 Session 碰撞避坑**：`tern new session <NAME>` **允许创建重名 session**。每次启动必须加 `--json`，立即保存返回的精确数值 `.block` 与唯一 `.session` ID；后续操作全部引用精确 `BLOCK` ID，清理单窗格优先 `tern close <BLOCK>`，关闭整个临时会话使用精确 `tern kill session <SESSION_ID>`（不要依赖可能重名的标题或 session 名称）。
+- **并行扇出**：多个独立 worker 在同一轮并发启动（建议每批不超过 4 个），各自保存精确 `block` 与 `session` ID。
+
+---
+
+## 核心原语二：按运行形态二分等待（严禁对交互式 Agent 用 `idle=MS`）
+
+**绝对禁止对交互式 TUI agent（如 `omp`、交互式 `claude`/`codex`）使用 `tern wait --until idle=MS`**：`idle=MS` 只看 PTY 输出静默时长（`quiet_ms`），而 `omp` 在深度思考或执行无输出长命令时，`working` 仍为 `true` 却常静默 30–75 秒以上，`idle=MS` 会稳定误唤醒。
+
+按目标进程的运行形态严格选用对应等待原语：
+
+| 目标形态 | 等待原语 | 说明 |
 |---|---|---|
-| 进程与窗格 | `orca worktree` / `orchestration worker-start` | `tern new session` / `tern new tab` / `tern split` |
-| 发任务 / 交互 | `orchestration send`（信箱） | 启动参数、`tern run`、`tern send ... paste\|text\|keys` |
-| 等完成 | Orca 主动唤醒 | 显式调用 `tern wait BLOCK --until exit\|prompt\|idle=MS --timeout SEC` |
-| 读结果 | `agent read` / `worker_done` | `tern capture BLOCK [--scrollback] [--surfaces] [--json]` |
-| 代码隔离 | 自动建 child worktree | 需要写隔离时先手动 `git worktree add`，再传 `--cwd DIR` |
+| **单路退出型**（`codex exec`、`claude -p`、`omp -p`、脚本） | `tern wait <BLOCK> --until exit --timeout 300 --json` | 等进程真实退出；超时返回退出码 `124` |
+| **多路退出型扇出** | 单进程 `tern events --filter pane_exited,pane_closed` | 逐行输出 NDJSON，一条命令同时监听多路 worker 退出，取代多路轮询 |
+| **交互式 shell / REPL** | `tern wait <BLOCK> --until prompt --timeout 180 --json` | 仅适用于带 shell integration 的交互 shell |
+| **交互式 `omp`（AGY / Claude / 脚本宿主）** | `scripts/tern-watch-pane.sh <BLOCK> ...` | 双权威源（`tern inspect` + `omp_session_file` JSONL）阻塞等待，结束输出单行 JSON |
+| **交互式 `omp`（Raft 宿主）** | `raft proc start` + `scripts/raft-wake-on-idle.sh` | 内部调用 `tern-watch-pane.sh`，完成后发 Raft 提醒唤醒，详见 [references/raft-wake.md](references/raft-wake.md) |
+
+### `tern events` 的精确边界（全部 10 种事件）
+
+`tern events [--filter KIND,...]` 仅支持以下 **10 种**事件：
+`client_connected`、`client_left`、`pane_spawned`、`pane_resized`、`pane_closed`、`pane_exited`、`layout_changed`、`title_changed`、`cwd_changed`、`bell`。
+
+其中**不包含** `working` 状态变更或 agent turn 结束事件，因此 `tern events` 只能用于监听退出型 worker（`pane_exited,pane_closed`），不可用于判定交互式 `omp` 单轮完成。
+
+### 通用双权威源等待器：`scripts/tern-watch-pane.sh`
+
+路径：`~/.local/share/agent-skills/repo/skills/shared/tern-orchestration/scripts/tern-watch-pane.sh`
+
+```bash
+tern-watch-pane.sh <block> \
+  [--mode auto|omp|exit] \
+  [--since <unix_sec>] \
+  [--baseline-users <int>] \
+  [--interval <sec=3>] \
+  [--settle <count=2>] \
+  [--timeout <sec=1200>]
+```
+
+行为与四重判停逻辑：
+- 每次轮询实时执行 `tern inspect --json` 读取当前窗格的 `working`、`quiet_ms`、`exited` 与 `omp_session_file`（兼容冷启动文件尚未落盘以及 `omp` 建 git worktree 后的路径迁移）。
+- 对 `omp` 窗格解析 `omp_session_file` JSONL：
+  - 排除 TTSR 纠偏产生的 `stopReason == "aborted"` 与工具间隙 `stopReason == "toolUse"`；
+  - 追踪 `toolResult` 中 `details.async.state == "running"` 启动的后台异步作业，直到对应 `toolCallId` 收到 `type == "custom"` / `customType == "job_result"` 才清零（`pending_jobs` 非空时不判停）；
+  - 检测到未决 `ask` 工具调用且 `quiet_ms >= 5000`（或 `working == false`）时立即早退返回 `blocked_ask`；
+  - `working == false`、末尾有效消息为 `assistant`、`stopReason` 为 `stop`/`length`/`error`、`pending_jobs` 为空且越过 `baseline_users`（或见过 `working == true` / 越过 `--since`）并连续稳定 `--settle` 次后退出。
+- stdout 始终输出单行 JSON：
+  `{"status":..., "block":..., "exited":..., "working":..., "quiet_ms":..., "omp_session_file":..., "user_count":..., "last_stop_reason":..., "pending_jobs":..., "blocked_ask":..., "elapsed_sec":...}`
+- `status` 取值与退出码：
+  - `done` / `assistant_error` / `blocked_ask` / `exited` / `gone` / `idle_after_work`：退出码 `0`
+  - `timeout`：退出码 `124`
+  - `inspect_failed`（`tern inspect` 连续 12 次失败或输出异常）：退出码 `2`
+
+不同宿主的非阻塞接入方式：
+- **AGY**：用 `run_command`（`WaitMsBeforeAsync: 500`，`NotificationTimeoutSeconds >= timeout`）在后台运行 `tern-watch-pane.sh`，无需轮询，脚本退出即由系统自动唤醒主会话；多路长程领导 `omp` 时直接改用 `tern-omp-lead`。
+- **Claude Code**：用后台 Bash 运行 `tern-watch-pane.sh`，完成后读取其 JSON 输出。
+- **Raft**：通过 `raft proc start` 启动 `scripts/raft-wake-on-idle.sh` 后立即结束本轮，详见 [references/raft-wake.md](references/raft-wake.md)。
 
 ---
 
-## 前置条件与窗口定位
+## 核心原语三：观测、排障与 JSONL 优先回收
 
-1. **必须有运行中的真实 Tern 窗口（session daemon）：**
-   `tern serve`（无头模式）**不起** session daemon，无法使用 `ls` / `new` / `wait` / `capture`。
-   先用 `tern ls --json` 确认可连通，并用 `tern inspect --json` 观察现有窗口与会话。
-2. **窗口选择：**
-   所有会话命令默认作用于当前 `$TERN_PANE` 所在窗口（否则 `$TERN_WINDOW_KEY`，否则第一个窗口）。多窗口环境下显式传 `--window KEY`（`tern inspect` 会显示窗口 key，第一个窗口为空串 `--window ""`）。
-3. **写代码隔离：**
-   - 只读任务（代码审查、分析、只读调研）：可直接共用当前 `--cwd`。
-   - 会修改文件的任务、或并行多个写手：先用 `git worktree` 建独立目录，再将该路径传给 `--cwd DIR`。
+### 1. `tern inspect --json` 与 `tern process <BLOCK> --json`
+
+- `tern inspect --json` **不接受位置参数**（传 block ID 会报参数错误），返回顶层 `sessions`、`detached`、`panes[]` 与 `clients[]`。每个 `panes[]` 条目包含：
+  - `working`（bool）：窗格内 agent 是否正在执行当前轮次。
+  - `quiet_ms`（ms）：距离上次 PTY 输出的静默毫秒数（仅作参考与 `ask` 卡顿辅助，不可单独判停）。
+  - `omp_session_file`（string | null）：`omp` 的 `.jsonl` 会话文件路径。注意两个真实行为：**冷启动首轮落盘前该路径可能已非空但磁盘文件尚未创建**；`omp` 在会话内创建 git worktree 时会经 OSC 1337 动态迁移该路径。每次检查必须从 `tern inspect --json` 实时重读并先检查文件是否存在。
+  - `exited`（number | null）：非 null 表示进程已退出及其退出码。
+  - `keep_open`（bool）、`followed`（bool）、`identity`。
+- `tern process <BLOCK> --json`：查看目标窗格的 `child`、`group` 与当前 `foreground` 进程，是排查工具卡死、子命令挂起或确认进程是否仍在运行的首选命令。
+
+### 2. 结果回收优先级
+
+1. **约定落盘产物 + `omp_session_file` JSONL（`omp` 窗格首选）**：
+   后台 detached pane 默认宽度仅 `cols=55` 或 `80`，直接截屏文本会被严重折行且混杂状态栏与折叠框。对 `omp` 优先从 `tern inspect --json` 拿到 `omp_session_file`，读取末尾 `type == "message"` 且 `message.role == "assistant"` 的正文与 `stopReason`，再核对工作区 `git status` / `git diff` 与约定产物文件。
+2. **`tern capture`（非 `omp` 终端或异常排障）**：
+   ```bash
+   tern capture "$BLOCK" --scrollback --json
+   tern capture "$BLOCK" --surfaces --scrollback --json
+   ```
+   对运行在 Tern 原生 TSP surface 上的程序（如 `omp`）必须加 `--surfaces` 才能抓到主界面正文；注意 `--ansi` 会忽略 `--surfaces`。
+3. **超时或异常处置**：
+   收到 `timeout`（退出码 `124`）不等于任务完成。先查 `tern inspect --json`（确认 `working`）、`tern process "$BLOCK" --json` 与 `tern capture "$BLOCK" --surfaces --scrollback --json`，再决定继续等待、发纠偏指令、发送中断（`tern send "$BLOCK" keys Ctrl-c`）或终止。
 
 ---
 
-## 编排标准流程
+## 清理现场与常见禁令
 
-### 1. 准备任务 Spec（避免 shell 转义与 heredoc 卡死）
-
-- 多行或复杂任务说明先用文件工具写入 `/tmp/tern-orch-<id>.md`（或目标 CLI 支持的 prompt 文件），**严禁使用 `<<` heredoc 或 `<<<` here-string**。
-- 每个 spec 必须自包含：目标、允许/禁止修改的范围、约束条件、以及完成后需要输出或落盘的证据路径。
-
-### 2. 启动跨 Harness Worker
-
-优先使用独立 session 或 tab，避免打扰用户当前聚焦的窗格：
+结果回收并独立核验完成后立即清理临时资源：
 
 ```bash
-# 新建独立会话运行一次性（non-interactive / print）模式的外部 harness
-tern new session "codex-review" --cwd /abs/path/to/work --keep-open -- \
-  codex exec "$(cat /tmp/tern-orch-spec.md)" --json
-
-# 或在当前/指定会话中开新 tab 或 split
-tern new tab --cwd /abs/path/to/work --keep-open -- claude -p "..."
-tern split @focused right --cwd /abs/path/to/work --keep-open -- ...
-```
-
-参数说明：
-- `--keep-open`：默认程序退出码为 `0` 时 block 会自动关闭；编排场景**务必加 `--keep-open`**，否则来不及 `capture` 输出就被销毁。
-- `--end-on-success`：仅当你明确不需要事后读终端屏幕（例如产物已约定写到文件）时使用。
-- 所有启动命令加 `--json`，记录返回的 `block` id（和 `session` 名），后续全部用精确 `BLOCK` id 操作，不要用容易重名的标题或程序名。
-
-**并行扇出：** 多个独立跨 harness worker 应在一条命令或同一轮并发启动（建议每批不超过 4 个），分别记录各自的 `BLOCK` id。
-
-### 3. 向已运行的交互式 Harness 派发输入
-
-若启动的是交互式 TUI（而非单次命令），用 `tern send` 投递内容，不要依赖 `tern run` 直接拼接复杂字符串：
-
-```bash
-# 粘贴多行文本后发回车（括号粘贴更安全）
-tern send "$BLOCK" paste "$(cat /tmp/tern-orch-spec.md)" --json
-tern send "$BLOCK" keys Return --json
-```
-
-### 4. 等待完成（有界等待）
-
-根据目标 harness 的运行形态选择等待条件，**必须显式设置 `--timeout`**：
-
-```bash
-# 1. 一次性非交互命令（如 codex exec / claude -p）：等进程退出
-tern wait "$BLOCK" --until exit --timeout 300 --json
-
-# 2. 交互式 shell / REPL：等回到提示符
-tern wait "$BLOCK" --until prompt --timeout 180 --json
-
-# 3. 交互式 TUI agent：等输出静默（如连续 3000ms 无新输出）
-tern wait "$BLOCK" --until idle=3000 --timeout 300 --json
-```
-
-- `tern wait` 超时退出码为 `124`。
-- 超时后先 `tern process "$BLOCK" --json` 和 `tern capture` 检查进度，再决定继续等待、发送中断（`tern send "$BLOCK" keys Ctrl-c`）或终止，不要无限循环死等。
-
-### 5. 回收结果与验证
-
-```bash
-# 读取文本输出（含回滚历史）
-tern capture "$BLOCK" --scrollback --json
-
-# 若目标 harness 使用了 Tern 原生 TSP surface（如 omp），必须加 --surfaces
-tern capture "$BLOCK" --surfaces --scrollback --json
-
-# 核对进程状态与退出码
-tern process "$BLOCK" --json
-```
-
-- `idle=MS` 只代表屏幕暂时停止变化，**不等于任务成功**；必须结合 `capture` 实际输出、约定产物文件或 `process` 退出状态判定结果。
-- 需要持续观察多个 worker 状态变更时，可用 `tern events --filter ...`（带超时或按需中断）。
-
-### 6. 清理现场
-
-结果回收完毕后及时清理编排创建的临时资源（不要误关用户原有的窗格）：
-
-```bash
-# 关闭单个 block
 tern close "$BLOCK"
-
-# 关闭整个临时编排 session（注意：tern kill 只接受 session <SESSION>）
-tern kill session "codex-review"
+tern kill session "$SESSION_ID"
 ```
-
----
-
-## 常见错误与禁令
 
 1. **禁止 `tern kill <BLOCK>`**：`tern kill` 只接受 `tern kill session <SESSION>`；关闭单个 pane/block 必须用 `tern close <BLOCK>`。
-2. **禁止漏掉 `--keep-open`**：未加 `--keep-open` 时，子命令一旦成功退出（exit 0），block 会立即关闭导致 `capture` 找不到目标。
-3. **禁止漏掉 `--surfaces`**：对运行在 Tern TSP surface 上的程序（如 `omp`）执行 `tern capture` 时，不加 `--surfaces` 会漏掉主界面文本。
-4. **禁止越界接管用户窗格**：不要对用户正在交互的原有窗格执行 `send`、`run`、`focus` 或 `close`；只操作本次编排新建的 `session` / `tab` / `block`。
-5. **禁止在 harness 内部滥用**：能用当前 harness 原生 subagent / swarm 解决的任务，不要拉起 `tern` 编排。
+2. **禁止对交互式 agent 使用 `tern wait --until idle=MS`**：必须改用 `scripts/tern-watch-pane.sh` 或 `scripts/raft-wake-on-idle.sh`。
+3. **禁止用 `"$(cat /tmp/spec.md)"` 拼接 shell 命令**：优先 `@/abs/path/spec.md` 或短文件路径指令；向运行中 TUI 投递用数组 `execve` 调 `tern send paste` + `0.4s` + `keys Return`。
+4. **禁止漏掉 `--keep-open` 或 `--surfaces`**：退出型命令需事后读屏时必加 `--keep-open`；抓取 `omp` surface 必加 `--surfaces`。
+5. **禁止不传 `--json` 或按可能重名的 session 名盲杀**：必须保存启动时的精确 `block` 与 `session` ID。
+6. **禁止越界操作用户窗格与同构套娃**：不碰非本次创建的窗格；单 harness 原生能力可完成的任务不走 Tern 编排。
