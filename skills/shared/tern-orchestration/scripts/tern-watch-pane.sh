@@ -17,11 +17,29 @@ def empty_session():
         "user_count": 0,
         "last_role": None,
         "last_stop_reason": None,
-        "last_error_message": None,
+        "stop_error_kind": None,
+        "error_message": None,
+        "last_event_at": None,
         "last_assistant_text": "",
         "pending_jobs": {},
         "pending_ask_id": None,
     }
+
+
+def extract_text_content(content):
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if (
+                isinstance(item, dict)
+                and item.get("type") == "text"
+                and isinstance(item.get("text"), str)
+            ):
+                parts.append(item["text"])
+        return "\n".join(parts).strip()
+    return ""
 
 
 def inspect_panes():
@@ -92,7 +110,9 @@ def parse_session_jsonl(path):
     user_count = 0
     last_role = None
     last_stop_reason = None
-    last_error_message = None
+    stop_error_kind = None
+    error_message = None
+    last_event_at = None
     last_assistant_text = ""
 
     for raw in lines:
@@ -105,21 +125,34 @@ def parse_session_jsonl(path):
             continue
         if not isinstance(entry, dict):
             continue
+        ts = entry.get("timestamp")
+        if ts is not None:
+            last_event_at = ts
         entry_type = entry.get("type")
         if entry_type == "message":
             msg = entry.get("message") if isinstance(entry.get("message"), dict) else entry
+            if ts is None and msg.get("timestamp") is not None:
+                last_event_at = msg.get("timestamp")
             role = msg.get("role")
             if role == "user":
                 user_count += 1
                 last_role = "user"
                 last_stop_reason = None
-                last_error_message = None
+                stop_error_kind = None
+                error_message = None
                 pending_ask_id = None
             elif role == "assistant":
                 last_role = "assistant"
                 stop_reason = msg.get("stopReason")
                 last_stop_reason = stop_reason
-                last_error_message = msg.get("errorMessage")
+                if stop_reason == "error":
+                    if stop_error_kind != "provider_refusal":
+                        stop_error_kind = "assistant_error"
+                    if msg.get("errorMessage"):
+                        error_message = msg.get("errorMessage")
+                else:
+                    stop_error_kind = None
+                    error_message = None
                 content = msg.get("content")
                 text_parts = []
                 if isinstance(content, str):
@@ -140,6 +173,7 @@ def parse_session_jsonl(path):
                 last_assistant_text = "\n".join(text_parts).strip()
             elif role == "toolResult":
                 last_role = "toolResult"
+                last_stop_reason = None
                 tcid = msg.get("toolCallId")
                 if pending_ask_id is not None and (
                     tcid == pending_ask_id or msg.get("toolName") == "ask"
@@ -157,16 +191,36 @@ def parse_session_jsonl(path):
                             "jobId": async_info.get("jobId"),
                             "toolName": msg.get("toolName"),
                         }
-        elif entry_type == "custom" and entry.get("customType") == "job_result":
+                    if details.get("source") == "assistant_stop_error":
+                        text_content = extract_text_content(msg.get("content"))
+                        error_msg = details.get("upstreamError") or text_content
+                        if stop_error_kind != "provider_refusal":
+                            stop_error_kind = "assistant_error"
+                            if error_msg:
+                                error_message = error_msg
+                        elif error_msg and (
+                            not error_message or error_message == "provider_refusal"
+                        ):
+                            error_message = error_msg
+        elif entry_type == "custom":
+            custom_type = entry.get("customType")
             data = entry.get("data")
-            tcid = data.get("toolCallId") if isinstance(data, dict) else None
-            if tcid:
-                pending_jobs.pop(tcid, None)
+            if custom_type == "job_result":
+                tcid = data.get("toolCallId") if isinstance(data, dict) else None
+                if tcid:
+                    pending_jobs.pop(tcid, None)
+            elif custom_type == "provider_refusal":
+                data_dict = data if isinstance(data, dict) else {}
+                refusal_error = data_dict.get("errorMessage") or "provider_refusal"
+                stop_error_kind = "provider_refusal"
+                error_message = refusal_error
 
     state["user_count"] = user_count
     state["last_role"] = last_role
     state["last_stop_reason"] = last_stop_reason
-    state["last_error_message"] = last_error_message
+    state["stop_error_kind"] = stop_error_kind
+    state["error_message"] = error_message
+    state["last_event_at"] = last_event_at
     state["last_assistant_text"] = last_assistant_text
     state["pending_jobs"] = pending_jobs
     state["pending_ask_id"] = pending_ask_id
@@ -193,6 +247,8 @@ def emit_and_exit(status, exit_code, block, last_pane, last_session, started):
         ),
         "user_count": last_session["user_count"],
         "last_stop_reason": last_session["last_stop_reason"],
+        "error_message": last_session["error_message"],
+        "last_event_at": last_session["last_event_at"],
         "pending_jobs": pending_list,
         "blocked_ask": last_session["pending_ask_id"] is not None,
         "elapsed_sec": round(time.monotonic() - started, 3),
@@ -269,10 +325,12 @@ def main():
                             idle_streak = 0
                         else:
                             stop_reason = session["last_stop_reason"]
+                            stop_error_kind = session["stop_error_kind"]
                             valid_stop = stop_reason in ("stop", "length", "error")
+                            has_stop_error = bool(stop_error_kind)
                             progressed = (
                                 session["user_count"] > args.baseline_users
-                                or (seen_working and valid_stop)
+                                or (seen_working and (valid_stop or has_stop_error))
                                 or (
                                     args.since > 0
                                     and session["mtime"] >= args.since
@@ -281,6 +339,20 @@ def main():
                             )
                             if session["pending_jobs"]:
                                 idle_streak = 0
+                            elif has_stop_error:
+                                if progressed:
+                                    idle_streak += 1
+                                    if idle_streak >= settle:
+                                        emit_and_exit(
+                                            stop_error_kind,
+                                            0,
+                                            args.block,
+                                            last_pane,
+                                            last_session,
+                                            started,
+                                        )
+                                else:
+                                    idle_streak = 0
                             elif session["last_role"] != "assistant" or not valid_stop:
                                 idle_streak = 0
                             elif progressed:
