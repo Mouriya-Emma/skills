@@ -151,6 +151,30 @@ const jobResultCustom = (toolCallId: string, jobId?: string) => ({
   data: jobId ? { toolCallId, jobId } : { toolCallId },
 });
 
+const providerRefusalCustom = (errorMessage: string, timestamp?: string) => ({
+  type: "custom",
+  customType: "provider_refusal",
+  ...(timestamp ? { timestamp } : {}),
+  data: { errorMessage },
+});
+
+const assistantStopErrorResult = (
+  toolCallId: string,
+  toolName: string,
+  upstreamError: string,
+  timestamp?: string,
+) => ({
+  type: "message",
+  ...(timestamp ? { timestamp } : {}),
+  message: {
+    role: "toolResult",
+    toolCallId,
+    toolName,
+    content: [{ type: "text", text: upstreamError }],
+    details: { source: "assistant_stop_error", upstreamError },
+  },
+});
+
 const runCmd = (cmd: readonly string[], env: Record<string, string>): RunResult => {
   const proc = Bun.spawnSync([...cmd], { env });
   return {
@@ -434,6 +458,99 @@ describe("tern-watch-pane.sh", () => {
     expect(res.code).toBe(124);
     const out = parseJson(res.stdout);
     expect(out.status).toBe("timeout");
+  });
+
+  test("provider_refusal followed by synthetic assistant_stop_error toolResult exits early after settle", () => {
+    const h = createHarness();
+    const sfile = join(h.dir, "provider-refusal.jsonl");
+    const refusalTs = "2026-12-08T10:00:01Z";
+    const resultTs = "2026-12-08T10:00:02Z";
+    writeFileSync(
+      sfile,
+      jsonl(
+        userMsg("run task"),
+        assistantToolUse([{ id: "tc-ref-1", name: "bash" }]),
+        providerRefusalCustom("request refused by provider policy", refusalTs),
+        assistantStopErrorResult("tc-ref-1", "bash", "synthetic tool abort", resultTs),
+      ),
+    );
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "20", working: false, quiet_ms: 300, omp_session_file: sfile }] } },
+        { response: { panes: [{ pane: "20", working: false, quiet_ms: 600, omp_session_file: sfile }] } },
+      ],
+    });
+
+    const res = runCmd([WATCH_SCRIPT, "20", "--mode", "omp", "--interval", "0.01", "--settle", "2", "--timeout", "5"], h.env);
+    expect(res.code).toBe(0);
+    const out = parseJson(res.stdout);
+    expect(out.status).toBe("provider_refusal");
+    expect(out.last_stop_reason).toBeNull();
+    expect(out.error_message).toBe("request refused by provider policy");
+    expect(out.last_event_at).toBe(resultTs);
+    expect(h.ternCalls().length).toBe(2);
+  });
+
+  test("synthetic assistant_stop_error toolResult without provider_refusal exits early with assistant_error", () => {
+    const h = createHarness();
+    const sfile = join(h.dir, "stop-error-tool-result.jsonl");
+    const resultTs = "2026-12-08T10:05:00Z";
+    writeFileSync(
+      sfile,
+      jsonl(
+        userMsg("run tool"),
+        assistantToolUse([{ id: "tc-err-1", name: "bash" }]),
+        assistantStopErrorResult("tc-err-1", "bash", "upstream stream reset", resultTs),
+      ),
+    );
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "21", working: false, quiet_ms: 200, omp_session_file: sfile }] } },
+        { response: { panes: [{ pane: "21", working: false, quiet_ms: 400, omp_session_file: sfile }] } },
+      ],
+    });
+
+    const res = runCmd([WATCH_SCRIPT, "21", "--mode", "omp", "--interval", "0.01", "--settle", "2", "--timeout", "5"], h.env);
+    expect(res.code).toBe(0);
+    const out = parseJson(res.stdout);
+    expect(out.status).toBe("assistant_error");
+    expect(out.last_stop_reason).toBeNull();
+    expect(out.error_message).toBe("upstream stream reset");
+    expect(out.last_event_at).toBe(resultTs);
+    expect(h.ternCalls().length).toBe(2);
+  });
+
+  test("new user turn and normal assistant stop after provider_refusal clears error and returns done", () => {
+    const h = createHarness();
+    const sfile = join(h.dir, "refusal-recovered.jsonl");
+    const doneTs = "2026-12-08T10:10:05Z";
+    writeFileSync(
+      sfile,
+      jsonl(
+        userMsg("first attempt"),
+        assistantToolUse([{ id: "tc-ref-2", name: "bash" }]),
+        providerRefusalCustom("temporary provider refusal", "2026-12-08T10:10:00Z"),
+        assistantStopErrorResult("tc-ref-2", "bash", "aborted after refusal", "2026-12-08T10:10:01Z"),
+        userMsg("retry with safe wording"),
+        { ...assistantMsg("stop", "completed successfully"), timestamp: doneTs },
+      ),
+    );
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "22", working: false, quiet_ms: 200, omp_session_file: sfile }] } },
+        { response: { panes: [{ pane: "22", working: false, quiet_ms: 400, omp_session_file: sfile }] } },
+      ],
+    });
+
+    const res = runCmd([WATCH_SCRIPT, "22", "--mode", "omp", "--interval", "0.01", "--settle", "2", "--timeout", "5"], h.env);
+    expect(res.code).toBe(0);
+    const out = parseJson(res.stdout);
+    expect(out.status).toBe("done");
+    expect(out.user_count).toBe(2);
+    expect(out.last_stop_reason).toBe("stop");
+    expect(out.error_message).toBeNull();
+    expect(out.last_event_at).toBe(doneTs);
+    expect(h.ternCalls().length).toBe(2);
   });
 });
 
@@ -767,5 +884,163 @@ describe("tern-omp", () => {
       true,
     );
     expect(existsSync(stateFile)).toBe(false);
+  });
+
+  test("status and read report provider_refusal and assistant_stop_error with error_message and last_event_at", () => {
+    const h = createHarness();
+    const sfile = join(h.dir, "status-read-errors.jsonl");
+    const refusalTs = "2026-12-08T11:00:01Z";
+    const refusalResultTs = "2026-12-08T11:00:02Z";
+    writeFileSync(
+      sfile,
+      jsonl(
+        userMsg("blocked prompt"),
+        assistantToolUse([{ id: "tc-sr-1", name: "bash" }]),
+        providerRefusalCustom("provider refused content", refusalTs),
+        assistantStopErrorResult("tc-sr-1", "bash", "tool call aborted", refusalResultTs),
+      ),
+    );
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "83", working: false, quiet_ms: 800, omp_session_file: sfile }] } },
+      ],
+      capture_response: { text: "refusal surface tail" },
+    });
+
+    const refusalStatusRes = runCmd([TERN_OMP_SCRIPT, "status", "83", "--state-dir", h.stateDir], h.env);
+    expect(refusalStatusRes.code).toBe(0);
+    const refusalStatus = parseJson(refusalStatusRes.stdout);
+    expect(refusalStatus.state).toBe("provider_refusal");
+    expect(refusalStatus.last_stop_reason).toBeNull();
+    expect(refusalStatus.error_message).toBe("tool call aborted");
+    expect(refusalStatus.last_event_at).toBe(refusalResultTs);
+
+    const refusalReadRes = runCmd([TERN_OMP_SCRIPT, "read", "83", "--state-dir", h.stateDir], h.env);
+    expect(refusalReadRes.code).toBe(0);
+    const refusalRead = parseJson(refusalReadRes.stdout);
+    expect(refusalRead.last_stop_reason).toBeNull();
+    expect(refusalRead.error_message).toBe("tool call aborted");
+    expect(refusalRead.last_event_at).toBe(refusalResultTs);
+
+    const stopErrTs = "2026-12-08T11:05:00Z";
+    writeFileSync(
+      sfile,
+      jsonl(
+        userMsg("broken tool"),
+        assistantToolUse([{ id: "tc-sr-2", name: "read" }]),
+        assistantStopErrorResult("tc-sr-2", "read", "upstream 502 error", stopErrTs),
+      ),
+    );
+
+    const errStatusRes = runCmd([TERN_OMP_SCRIPT, "status", "83", "--state-dir", h.stateDir], h.env);
+    expect(errStatusRes.code).toBe(0);
+    const errStatus = parseJson(errStatusRes.stdout);
+    expect(errStatus.state).toBe("assistant_error");
+    expect(errStatus.last_stop_reason).toBeNull();
+    expect(errStatus.error_message).toBe("upstream 502 error");
+    expect(errStatus.last_event_at).toBe(stopErrTs);
+
+    const errReadRes = runCmd([TERN_OMP_SCRIPT, "read", "83", "--state-dir", h.stateDir], h.env);
+    expect(errReadRes.code).toBe(0);
+    const errRead = parseJson(errReadRes.stdout);
+    expect(errRead.last_stop_reason).toBeNull();
+    expect(errRead.error_message).toBe("upstream 502 error");
+    expect(errRead.last_event_at).toBe(stopErrTs);
+  });
+
+  test("wait exits early on provider_refusal with empty last_assistant_text and full diagnostics", () => {
+    const h = createHarness();
+    const sfile = join(h.dir, "wait-refusal.jsonl");
+    const refusalTs = "2026-12-08T11:10:01Z";
+    const resultTs = "2026-12-08T11:10:02Z";
+    writeFileSync(
+      join(h.stateDir, "84.json"),
+      JSON.stringify({ block: "84", baseline_users: 1, omp_session_file: sfile }),
+    );
+    writeFileSync(
+      sfile,
+      jsonl(
+        userMsg("turn 1"),
+        assistantMsg("stop", "stale previous turn text"),
+        userMsg("turn 2"),
+        assistantToolUse([{ id: "tc-wr-1", name: "bash" }]),
+        providerRefusalCustom("safety refusal from provider", refusalTs),
+        assistantStopErrorResult("tc-wr-1", "bash", "synthetic stop error", resultTs),
+      ),
+    );
+    const fg = { pid: 9001, name: "omp" };
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "84", working: false, quiet_ms: 200, omp_session_file: sfile }] } },
+        { response: { panes: [{ pane: "84", working: false, quiet_ms: 400, omp_session_file: sfile }] } },
+      ],
+      process_response: fg,
+      capture_response: { text: "provider refused request\nready>" },
+    });
+
+    const res = runCmd(
+      [TERN_OMP_SCRIPT, "wait", "84", "--interval", "0.01", "--settle", "2", "--timeout", "5", "--state-dir", h.stateDir],
+      h.env,
+    );
+    expect(res.code).toBe(0);
+    const out = parseJson(res.stdout);
+    expect(out.ok).toBe(true);
+    expect(out.status).toBe("provider_refusal");
+    expect(out.state_file_found).toBe(true);
+    expect(out.last_assistant_text).toBe("");
+    expect(out.error_message).toBe("synthetic stop error");
+    expect(out.last_event_at).toBe(resultTs);
+    expect(out.recent_tools).toEqual([{ name: "bash", id: "tc-wr-1" }]);
+    expect(out.surface_tail).toBe("provider refused request\nready>");
+    expect(out.foreground_process).toEqual(fg);
+  });
+
+  test("wait timeout with pending_jobs includes recent_tools and last_event_at, and missing state reports state_file_found false", () => {
+    const h = createHarness();
+    const sfile = join(h.dir, "wait-pending-timeout.jsonl");
+    const eventTs = "2026-12-08T11:20:05Z";
+    writeFileSync(
+      sfile,
+      jsonl(
+        userMsg("start async job"),
+        assistantToolUse([{ id: "tc-pend-1", name: "bash" }]),
+        { ...asyncToolResult("tc-pend-1", "job-501", "bash", "running"), timestamp: "2026-12-08T11:20:01Z" },
+        { ...assistantMsg("stop", "waiting on background job"), timestamp: eventTs },
+      ),
+    );
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "85", working: false, quiet_ms: 1000, omp_session_file: sfile }] } },
+      ],
+      process_response: { pid: 9002, name: "omp" },
+      capture_response: { text: "running job-501" },
+    });
+
+    const waitRes = runCmd(
+      [TERN_OMP_SCRIPT, "wait", "85", "--interval", "0.01", "--settle", "2", "--timeout", "0.06", "--state-dir", h.stateDir],
+      h.env,
+    );
+    expect(waitRes.code).toBe(124);
+    const waitOut = parseJson(waitRes.stdout);
+    expect(waitOut.ok).toBe(false);
+    expect(waitOut.status).toBe("timeout");
+    expect(waitOut.state_file_found).toBe(false);
+    expect((waitOut.pending_jobs as unknown[]).length).toBe(1);
+    expect(waitOut.recent_tools).toEqual([{ name: "bash", id: "tc-pend-1" }]);
+    expect(waitOut.last_event_at).toBe(eventTs);
+
+    const idleFile = join(h.dir, "stop-missing-state.jsonl");
+    writeFileSync(idleFile, jsonl(userMsg("done"), assistantMsg("stop", "ok")));
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "86", working: false, quiet_ms: 1000, omp_session_file: idleFile }] } },
+      ],
+    });
+    const stopRes = runCmd([TERN_OMP_SCRIPT, "stop", "86", "--state-dir", h.stateDir], h.env);
+    expect(stopRes.code).toBe(0);
+    const stopOut = parseJson(stopRes.stdout);
+    expect(stopOut.ok).toBe(true);
+    expect(stopOut.action).toBe("close");
+    expect(stopOut.state_file_found).toBe(false);
   });
 });
