@@ -187,11 +187,13 @@ def empty_parsed():
         "user_count": 0,
         "last_role": None,
         "last_stop_reason": None,
+        "stop_error_kind": None,
         "pending_jobs": [],
         "blocked_ask": False,
         "ask_tool_call_ids": [],
         "last_assistant_text": "",
         "error_message": None,
+        "last_event_at": None,
         "recent_tools": [],
     }
 
@@ -217,10 +219,12 @@ def parse_session_jsonl(session_file, max_chars=None):
     user_count = 0
     last_role = None
     last_stop_reason = None
+    stop_error_kind = None
     pending_jobs = {}
     open_asks = {}
     last_assistant_text = ""
     error_message = None
+    last_event_at = None
     recent_tools = []
 
     try:
@@ -236,6 +240,29 @@ def parse_session_jsonl(session_file, max_chars=None):
                 if not isinstance(entry, dict):
                     continue
                 etype = entry.get("type")
+                ts = entry.get("timestamp")
+                if ts is None:
+                    data_obj = entry.get("data")
+                    if isinstance(data_obj, dict):
+                        ts = data_obj.get("recordedAt")
+                if ts is None and etype == "message":
+                    msg_obj = entry.get("message")
+                    if isinstance(msg_obj, dict):
+                        ts = msg_obj.get("timestamp")
+                if ts is not None:
+                    last_event_at = ts
+
+                if etype == "custom" and entry.get("customType") == "provider_refusal":
+                    data = entry.get("data")
+                    err_msg = data.get("errorMessage") if isinstance(data, dict) else None
+                    stop_error_kind = "provider_refusal"
+                    error_message = (
+                        err_msg
+                        if isinstance(err_msg, str) and err_msg
+                        else "provider_refusal"
+                    )
+                    continue
+
                 if etype == "custom" and entry.get("customType") == "job_result":
                     data = entry.get("data")
                     if isinstance(data, dict):
@@ -263,15 +290,20 @@ def parse_session_jsonl(session_file, max_chars=None):
                     user_count += 1
                     last_role = "user"
                     last_stop_reason = None
+                    stop_error_kind = None
                     error_message = None
                     open_asks.clear()
                 elif role == "assistant":
                     last_role = "assistant"
                     sr = msg.get("stopReason")
                     last_stop_reason = sr if isinstance(sr, str) else None
-                    if sr == "error" and isinstance(msg.get("errorMessage"), str):
-                        error_message = msg.get("errorMessage")
-                    elif sr != "error":
+                    if sr == "error":
+                        if isinstance(msg.get("errorMessage"), str) and msg.get("errorMessage"):
+                            error_message = msg.get("errorMessage")
+                        if not stop_error_kind:
+                            stop_error_kind = "assistant_error"
+                    else:
+                        stop_error_kind = None
                         error_message = None
                     content = msg.get("content")
                     text = extract_text_from_content(content)
@@ -291,6 +323,7 @@ def parse_session_jsonl(session_file, max_chars=None):
                                     open_asks[ask_key] = True
                 elif role == "toolResult":
                     last_role = "toolResult"
+                    last_stop_reason = None
                     tc_id = msg.get("toolCallId")
                     if tc_id is not None:
                         open_asks.pop(str(tc_id), None)
@@ -298,6 +331,18 @@ def parse_session_jsonl(session_file, max_chars=None):
                         open_asks.clear()
                     details = msg.get("details")
                     if isinstance(details, dict):
+                        if details.get("source") == "assistant_stop_error":
+                            upstream = details.get("upstreamError")
+                            if isinstance(upstream, str) and upstream.strip():
+                                error_message = upstream.strip()
+                            else:
+                                content_text = extract_text_from_content(msg.get("content"))
+                                if content_text:
+                                    error_message = content_text
+                                elif not error_message:
+                                    error_message = "assistant_stop_error"
+                            if stop_error_kind != "provider_refusal":
+                                stop_error_kind = "assistant_error"
                         async_info = details.get("async")
                         if isinstance(async_info, dict):
                             astate = async_info.get("state")
@@ -326,11 +371,13 @@ def parse_session_jsonl(session_file, max_chars=None):
         "user_count": user_count,
         "last_role": last_role,
         "last_stop_reason": last_stop_reason,
+        "stop_error_kind": stop_error_kind,
         "pending_jobs": list(pending_jobs.values()),
         "blocked_ask": len(open_asks) > 0,
         "ask_tool_call_ids": list(open_asks.keys()),
         "last_assistant_text": last_assistant_text,
         "error_message": error_message,
+        "last_event_at": last_event_at,
         "recent_tools": recent_tools,
     }
 
@@ -358,6 +405,8 @@ def compute_state(pane, parsed, baseline_users):
         return "waiting_async"
     if parsed["blocked_ask"]:
         return "blocked_ask"
+    if parsed.get("stop_error_kind"):
+        return parsed["stop_error_kind"]
     if parsed["last_role"] == "assistant" and parsed["last_stop_reason"] == "aborted":
         return "idle_aborted"
     if (
@@ -541,6 +590,8 @@ def cmd_status(args):
                 "user_count": 0,
                 "baseline_users": baseline_users,
                 "last_stop_reason": None,
+                "error_message": None,
+                "last_event_at": None,
                 "pending_jobs": [],
                 "blocked_ask": False,
                 "foreground_process": None,
@@ -567,6 +618,8 @@ def cmd_status(args):
             "user_count": parsed["user_count"],
             "baseline_users": baseline_users,
             "last_stop_reason": parsed["last_stop_reason"],
+            "error_message": parsed["error_message"],
+            "last_event_at": parsed["last_event_at"],
             "pending_jobs": parsed["pending_jobs"],
             "blocked_ask": parsed["blocked_ask"],
             "foreground_process": fg,
@@ -577,6 +630,7 @@ def cmd_status(args):
 
 def cmd_wait(args):
     block_str = str(args.block)
+    state_file_found = os.path.isfile(state_path(args.state_dir, block_str))
     state = load_state(args.state_dir, block_str)
     window = resolve_window(args.window, state)
     baseline_users = (
@@ -588,6 +642,7 @@ def cmd_wait(args):
     started = time.monotonic()
     seen_work = False
     done_streak = 0
+    error_streak = 0
     idle_work_streak = 0
     inspect_fails = 0
     missing_streak = 0
@@ -635,17 +690,29 @@ def cmd_wait(args):
                 if working:
                     seen_work = True
                     done_streak = 0
+                    error_streak = 0
                     idle_work_streak = 0
                 else:
                     if len(parsed["pending_jobs"]) > 0:
                         done_streak = 0
+                        error_streak = 0
                         idle_work_streak = 0
+                    elif parsed.get("stop_error_kind") and (
+                        parsed["user_count"] > baseline_users or seen_work
+                    ):
+                        error_streak += 1
+                        done_streak = 0
+                        idle_work_streak = 0
+                        if error_streak >= args.settle:
+                            status = parsed["stop_error_kind"]
+                            break
                     elif (
                         parsed["user_count"] > baseline_users
                         and parsed["last_role"] == "assistant"
                         and parsed["last_stop_reason"] in TERMINAL_STOP_REASONS
                     ):
                         done_streak += 1
+                        error_streak = 0
                         idle_work_streak = 0
                         if done_streak >= args.settle:
                             status = (
@@ -656,15 +723,18 @@ def cmd_wait(args):
                             break
                     elif parsed["last_stop_reason"] in ("aborted", "toolUse"):
                         done_streak = 0
+                        error_streak = 0
                         idle_work_streak = 0
                     elif seen_work:
                         done_streak = 0
+                        error_streak = 0
                         idle_work_streak += 1
                         if idle_work_streak >= max(args.settle + 1, 3):
                             status = "idle_after_work"
                             break
                     else:
                         done_streak = 0
+                        error_streak = 0
 
         elapsed = time.monotonic() - started
         if elapsed >= args.timeout:
@@ -676,10 +746,16 @@ def cmd_wait(args):
             time.sleep(sleep_for)
 
     elapsed_sec = round(time.monotonic() - started, 2)
+    assistant_text = (
+        ""
+        if status in ("provider_refusal", "assistant_error")
+        else last_parsed["last_assistant_text"]
+    )
     result = {
         "ok": status not in ("timeout", "inspect_failed"),
         "status": status,
         "block": block_str,
+        "state_file_found": state_file_found,
         "elapsed_sec": elapsed_sec,
         "omp_session_file": last_sfile or None,
         "exited": last_pane.get("exited") if last_pane else None,
@@ -688,12 +764,14 @@ def cmd_wait(args):
         "user_count": last_parsed["user_count"],
         "baseline_users": baseline_users,
         "last_stop_reason": last_parsed["last_stop_reason"],
+        "error_message": last_parsed["error_message"],
+        "last_event_at": last_parsed["last_event_at"],
         "pending_jobs": last_parsed["pending_jobs"],
         "blocked_ask": last_parsed["blocked_ask"],
-        "last_assistant_text": last_parsed["last_assistant_text"],
+        "last_assistant_text": assistant_text,
     }
-    if last_parsed.get("error_message"):
-        result["error_message"] = last_parsed["error_message"]
+    if status != "done" or len(last_parsed["pending_jobs"]) > 0:
+        result["recent_tools"] = last_parsed["recent_tools"][-5:]
     if status == "inspect_failed" and last_err:
         result["error"] = last_err
 
@@ -701,10 +779,11 @@ def cmd_wait(args):
         "timeout",
         "blocked_ask",
         "assistant_error",
+        "provider_refusal",
         "exited",
         "gone",
         "idle_after_work",
-    ) or not last_parsed["last_assistant_text"]
+    ) or not assistant_text
 
     if need_diagnostics:
         if status in ("gone", "inspect_failed"):
@@ -744,6 +823,8 @@ def cmd_read(args):
             "session_file_exists": False,
             "user_count": 0,
             "last_stop_reason": None,
+            "error_message": None,
+            "last_event_at": None,
             "last_assistant_text": "",
             "recent_tools": [],
             "pending_jobs": [],
@@ -774,6 +855,8 @@ def cmd_read(args):
         "session_file_exists": parsed["exists"],
         "user_count": parsed["user_count"],
         "last_stop_reason": parsed["last_stop_reason"],
+        "error_message": parsed["error_message"],
+        "last_event_at": parsed["last_event_at"],
         "last_assistant_text": parsed["last_assistant_text"],
         "recent_tools": parsed["recent_tools"][-5:],
         "pending_jobs": parsed["pending_jobs"],
@@ -788,6 +871,7 @@ def cmd_read(args):
 
 def cmd_stop(args):
     block_str = str(args.block)
+    state_file_found = os.path.isfile(state_path(args.state_dir, block_str))
     state = load_state(args.state_dir, block_str)
     window = resolve_window(args.window, state)
 
@@ -840,7 +924,12 @@ def cmd_stop(args):
         except OSError:
             pass
 
-    result = {"ok": True, "action": action, "block": block_str}
+    result = {
+        "ok": True,
+        "action": action,
+        "block": block_str,
+        "state_file_found": state_file_found,
+    }
     result.update(extra)
     emit_json(result)
 
