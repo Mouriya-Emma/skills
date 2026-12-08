@@ -1,0 +1,771 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { join, resolve } from "node:path";
+
+const REPO = resolve(import.meta.dir, "..");
+const WATCH_SCRIPT = join(REPO, "skills", "shared", "tern-orchestration", "scripts", "tern-watch-pane.sh");
+const LEGACY_WAKE_SCRIPT = join(REPO, "skills", "shared", "tern", "scripts", "raft-wake-on-idle.sh");
+const TERN_OMP_SCRIPT = join(REPO, "skills", "agy", "tern-omp-lead", "scripts", "tern-omp");
+
+type InspectStep = {
+  readonly response?: unknown;
+  readonly exit_code?: number;
+  readonly write_files?: Readonly<Record<string, string>>;
+  readonly append_files?: Readonly<Record<string, string>>;
+};
+
+type MockTernConfig = {
+  readonly inspect_steps?: readonly InspectStep[];
+  readonly new_session_response?: unknown;
+  readonly process_response?: unknown;
+  readonly capture_response?: unknown;
+};
+
+type RunResult = {
+  readonly code: number;
+  readonly stdout: string;
+  readonly stderr: string;
+};
+
+type Harness = {
+  readonly dir: string;
+  readonly binDir: string;
+  readonly stateDir: string;
+  readonly env: Record<string, string>;
+  readonly setTernConfig: (config: MockTernConfig) => void;
+  readonly ternCalls: () => string[][];
+  readonly raftCalls: () => string[][];
+  readonly resetLogs: () => void;
+};
+
+const FAKE_TERN_PY = [
+  "#!/usr/bin/env python3",
+  "import json, os, sys",
+  "cfg_path = os.environ['MOCK_TERN_CONFIG']",
+  "log_path = os.environ['MOCK_TERN_LOG']",
+  "ctr_path = os.environ['MOCK_TERN_COUNTER']",
+  "args = sys.argv[1:]",
+  "with open(log_path, 'a', encoding='utf-8') as f:",
+  "    f.write(json.dumps(args) + '\\n')",
+  "with open(cfg_path, 'r', encoding='utf-8') as f:",
+  "    cfg = json.load(f)",
+  "cmd = args[0] if args else ''",
+  "if cmd == 'inspect':",
+  "    idx = 0",
+  "    if os.path.exists(ctr_path):",
+  "        with open(ctr_path, 'r', encoding='utf-8') as f:",
+  "            raw = f.read().strip()",
+  "            idx = int(raw) if raw else 0",
+  "    with open(ctr_path, 'w', encoding='utf-8') as f:",
+  "        f.write(str(idx + 1))",
+  "    steps = cfg.get('inspect_steps', [])",
+  "    step = steps[min(idx, len(steps) - 1)] if steps else {'response': {'panes': []}}",
+  "    for p, content in (step.get('write_files') or {}).items():",
+  "        os.makedirs(os.path.dirname(p), exist_ok=True)",
+  "        with open(p, 'w', encoding='utf-8') as wf:",
+  "            wf.write(content)",
+  "    for p, content in (step.get('append_files') or {}).items():",
+  "        os.makedirs(os.path.dirname(p), exist_ok=True)",
+  "        with open(p, 'a', encoding='utf-8') as af:",
+  "            af.write(content)",
+  "    code = int(step.get('exit_code', 0))",
+  "    if code != 0:",
+  "        sys.stderr.write('mock inspect failure\\n')",
+  "        sys.exit(code)",
+  "    sys.stdout.write(json.dumps(step.get('response', {'panes': []})) + '\\n')",
+  "    sys.exit(0)",
+  "if cmd == 'new':",
+  "    sys.stdout.write(json.dumps(cfg.get('new_session_response', {'block': '42', 'session': 'sess-42'})) + '\\n')",
+  "    sys.exit(0)",
+  "if cmd == 'process':",
+  "    sys.stdout.write(json.dumps(cfg.get('process_response', {'pid': 1234, 'name': 'omp'})) + '\\n')",
+  "    sys.exit(0)",
+  "if cmd == 'capture':",
+  "    sys.stdout.write(json.dumps(cfg.get('capture_response', {'text': 'surface line 1\\nsurface line 2'})) + '\\n')",
+  "    sys.exit(0)",
+  "sys.stdout.write(json.dumps({'ok': True}) + '\\n')",
+].join("\n") + "\n";
+
+const FAKE_RAFT_PY = [
+  "#!/usr/bin/env python3",
+  "import json, os, sys",
+  "log_path = os.environ['MOCK_RAFT_LOG']",
+  "with open(log_path, 'a', encoding='utf-8') as f:",
+  "    f.write(json.dumps(sys.argv[1:]) + '\\n')",
+  "sys.stdout.write(json.dumps({'ok': True}) + '\\n')",
+].join("\n") + "\n";
+
+const jsonl = (...entries: unknown[]): string =>
+  entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n";
+
+const userMsg = (text: string) => ({
+  type: "message",
+  message: { role: "user", content: [{ type: "text", text }] },
+});
+
+const assistantMsg = (stopReason: string, text: string, extra: Record<string, unknown> = {}) => ({
+  type: "message",
+  message: {
+    role: "assistant",
+    stopReason,
+    content: text ? [{ type: "text", text }] : [],
+    ...extra,
+  },
+});
+
+const assistantToolUse = (calls: readonly { id: string; name: string; arguments?: Record<string, unknown> }[]) => ({
+  type: "message",
+  message: {
+    role: "assistant",
+    stopReason: "toolUse",
+    content: calls.map((call) => ({
+      type: "toolCall",
+      id: call.id,
+      name: call.name,
+      arguments: call.arguments ?? {},
+    })),
+  },
+});
+
+const asyncToolResult = (toolCallId: string, jobId: string, toolName = "bash", state = "running") => ({
+  type: "message",
+  message: {
+    role: "toolResult",
+    toolCallId,
+    toolName,
+    details: { async: { state, jobId, type: toolName } },
+  },
+});
+
+const jobResultCustom = (toolCallId: string, jobId?: string) => ({
+  type: "custom",
+  customType: "job_result",
+  data: jobId ? { toolCallId, jobId } : { toolCallId },
+});
+
+const runCmd = (cmd: readonly string[], env: Record<string, string>): RunResult => {
+  const proc = Bun.spawnSync([...cmd], { env });
+  return {
+    code: proc.exitCode,
+    stdout: proc.stdout.toString(),
+    stderr: proc.stderr.toString(),
+  };
+};
+
+const parseJson = (text: string): Record<string, unknown> => JSON.parse(text.trim());
+
+const scratchDirs: string[] = [];
+
+const createHarness = (): Harness => {
+  const dir = mkdtempSync("/tmp/tern-scripts-test-");
+  scratchDirs.push(dir);
+  const binDir = join(dir, "bin");
+  const stateDir = join(dir, "state");
+  mkdirSync(binDir, { recursive: true });
+  mkdirSync(stateDir, { recursive: true });
+
+  const ternBin = join(binDir, "tern");
+  const raftBin = join(binDir, "raft");
+  writeFileSync(ternBin, FAKE_TERN_PY);
+  writeFileSync(raftBin, FAKE_RAFT_PY);
+  chmodSync(ternBin, 0o755);
+  chmodSync(raftBin, 0o755);
+
+  const configPath = join(dir, "tern-config.json");
+  const ternLogPath = join(dir, "tern-calls.jsonl");
+  const ternCounterPath = join(dir, "tern-counter.txt");
+  const raftLogPath = join(dir, "raft-calls.jsonl");
+
+  const setTernConfig = (config: MockTernConfig): void => {
+    writeFileSync(configPath, JSON.stringify(config));
+    writeFileSync(ternCounterPath, "0");
+  };
+
+  setTernConfig({ inspect_steps: [{ response: { panes: [] } }] });
+
+  const env: Record<string, string> = {
+    ...Object.fromEntries(
+      Object.entries(process.env).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
+    ),
+    PATH: `${binDir}:${process.env.PATH ?? ""}`,
+    MOCK_TERN_CONFIG: configPath,
+    MOCK_TERN_LOG: ternLogPath,
+    MOCK_TERN_COUNTER: ternCounterPath,
+    MOCK_RAFT_LOG: raftLogPath,
+  };
+
+  const readCalls = (logFile: string): string[][] => {
+    if (!existsSync(logFile)) return [];
+    const content = readFileSync(logFile, "utf8").trim();
+    if (!content) return [];
+    return content.split("\n").map((line) => JSON.parse(line) as string[]);
+  };
+
+  const resetLogs = (): void => {
+    rmSync(ternLogPath, { force: true });
+    rmSync(raftLogPath, { force: true });
+  };
+
+  return {
+    dir,
+    binDir,
+    stateDir,
+    env,
+    setTernConfig,
+    ternCalls: () => readCalls(ternLogPath),
+    raftCalls: () => readCalls(raftLogPath),
+    resetLogs,
+  };
+};
+
+afterEach(() => {
+  for (const dir of scratchDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("tern-watch-pane.sh", () => {
+  test("cold start with missing omp_session_file waits until file is created and settled", () => {
+    const h = createHarness();
+    const sfile = join(h.dir, "cold-session.jsonl");
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "10", working: false, quiet_ms: 9000, omp_session_file: sfile }] } },
+        { response: { panes: [{ pane: "10", working: true, quiet_ms: 0, omp_session_file: sfile }] } },
+        {
+          write_files: { [sfile]: jsonl(userMsg("hello"), assistantMsg("stop", "cold start complete")) },
+          response: { panes: [{ pane: "10", working: false, quiet_ms: 200, omp_session_file: sfile }] },
+        },
+        { response: { panes: [{ pane: "10", working: false, quiet_ms: 400, omp_session_file: sfile }] } },
+      ],
+    });
+
+    const res = runCmd([WATCH_SCRIPT, "10", "--mode", "omp", "--interval", "0.01", "--settle", "2", "--timeout", "5"], h.env);
+    expect(res.code).toBe(0);
+    const out = parseJson(res.stdout);
+    expect(out.status).toBe("done");
+    expect(out.user_count).toBe(1);
+    expect(out.last_stop_reason).toBe("stop");
+    expect(h.ternCalls().length).toBe(4);
+  });
+
+  test("working true with high quiet_ms does not stop until working false settles", () => {
+    const h = createHarness();
+    const sfile = join(h.dir, "quiet-working.jsonl");
+    writeFileSync(sfile, jsonl(userMsg("task"), assistantMsg("stop", "done text")));
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "11", working: true, quiet_ms: 60000, omp_session_file: sfile }] } },
+        { response: { panes: [{ pane: "11", working: true, quiet_ms: 60000, omp_session_file: sfile }] } },
+        { response: { panes: [{ pane: "11", working: true, quiet_ms: 60000, omp_session_file: sfile }] } },
+        { response: { panes: [{ pane: "11", working: false, quiet_ms: 60000, omp_session_file: sfile }] } },
+        { response: { panes: [{ pane: "11", working: false, quiet_ms: 60000, omp_session_file: sfile }] } },
+      ],
+    });
+
+    const res = runCmd([WATCH_SCRIPT, "11", "--mode", "omp", "--interval", "0.01", "--settle", "2", "--timeout", "5"], h.env);
+    expect(res.code).toBe(0);
+    const out = parseJson(res.stdout);
+    expect(out.status).toBe("done");
+    expect(out.working).toBe(false);
+    expect(h.ternCalls().length).toBe(5);
+  });
+
+  test("ttsr aborted stopReason does not mark done until a real stop follows", () => {
+    const h = createHarness();
+    const sfile = join(h.dir, "ttsr.jsonl");
+    writeFileSync(sfile, jsonl(userMsg("run"), assistantMsg("aborted", "interrupted")));
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "12", working: false, quiet_ms: 8000, omp_session_file: sfile }] } },
+        { response: { panes: [{ pane: "12", working: false, quiet_ms: 9000, omp_session_file: sfile }] } },
+        {
+          append_files: { [sfile]: jsonl(assistantMsg("stop", "recovered")) },
+          response: { panes: [{ pane: "12", working: false, quiet_ms: 100, omp_session_file: sfile }] },
+        },
+        { response: { panes: [{ pane: "12", working: false, quiet_ms: 200, omp_session_file: sfile }] } },
+      ],
+    });
+
+    const res = runCmd([WATCH_SCRIPT, "12", "--mode", "omp", "--interval", "0.01", "--settle", "2", "--timeout", "5"], h.env);
+    expect(res.code).toBe(0);
+    const out = parseJson(res.stdout);
+    expect(out.status).toBe("done");
+    expect(out.last_stop_reason).toBe("stop");
+    expect(h.ternCalls().length).toBe(4);
+  });
+
+  test("running async job blocks completion until custom job_result clears it", () => {
+    const h = createHarness();
+    const sfile = join(h.dir, "async-jobs.jsonl");
+    writeFileSync(
+      sfile,
+      jsonl(
+        userMsg("run background build"),
+        assistantToolUse([{ id: "tc-bg-1", name: "bash" }]),
+        asyncToolResult("tc-bg-1", "job-99", "bash", "running"),
+        assistantMsg("stop", "started background build"),
+      ),
+    );
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "13", working: false, quiet_ms: 10000, omp_session_file: sfile }] } },
+        { response: { panes: [{ pane: "13", working: false, quiet_ms: 12000, omp_session_file: sfile }] } },
+        {
+          append_files: { [sfile]: jsonl(jobResultCustom("tc-bg-1", "job-99")) },
+          response: { panes: [{ pane: "13", working: false, quiet_ms: 100, omp_session_file: sfile }] },
+        },
+        { response: { panes: [{ pane: "13", working: false, quiet_ms: 200, omp_session_file: sfile }] } },
+      ],
+    });
+
+    const res = runCmd([WATCH_SCRIPT, "13", "--mode", "omp", "--interval", "0.01", "--settle", "2", "--timeout", "5"], h.env);
+    expect(res.code).toBe(0);
+    const out = parseJson(res.stdout);
+    expect(out.status).toBe("done");
+    expect(out.pending_jobs).toEqual([]);
+    expect(h.ternCalls().length).toBe(4);
+  });
+
+  test("pending ask toolCall with quiet_ms >= 5000 exits early with blocked_ask", () => {
+    const h = createHarness();
+    const sfile = join(h.dir, "ask.jsonl");
+    writeFileSync(sfile, jsonl(userMsg("need choice"), assistantToolUse([{ id: "ask-1", name: "ask" }])));
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "14", working: true, quiet_ms: 5000, omp_session_file: sfile }] } },
+      ],
+    });
+
+    const res = runCmd([WATCH_SCRIPT, "14", "--mode", "omp", "--interval", "0.01", "--settle", "2", "--timeout", "5"], h.env);
+    expect(res.code).toBe(0);
+    const out = parseJson(res.stdout);
+    expect(out.status).toBe("blocked_ask");
+    expect(out.blocked_ask).toBe(true);
+    expect(h.ternCalls().length).toBe(1);
+  });
+
+  test("worktree omp_session_file migration switches from path A to path B and marks done", () => {
+    const h = createHarness();
+    const pathA = join(h.dir, "worktree-a.jsonl");
+    const pathB = join(h.dir, "worktree-b.jsonl");
+    writeFileSync(pathA, jsonl(userMsg("start in repo")));
+    writeFileSync(pathB, jsonl(userMsg("start in repo"), assistantMsg("stop", "finished in worktree")));
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "15", working: true, quiet_ms: 0, omp_session_file: pathA }] } },
+        { response: { panes: [{ pane: "15", working: false, quiet_ms: 200, omp_session_file: pathB }] } },
+        { response: { panes: [{ pane: "15", working: false, quiet_ms: 400, omp_session_file: pathB }] } },
+      ],
+    });
+
+    const res = runCmd([WATCH_SCRIPT, "15", "--mode", "omp", "--interval", "0.01", "--settle", "2", "--timeout", "5"], h.env);
+    expect(res.code).toBe(0);
+    const out = parseJson(res.stdout);
+    expect(out.status).toBe("done");
+    expect(out.omp_session_file).toBe(pathB);
+    expect(h.ternCalls().length).toBe(3);
+  });
+
+  test("stopReason error returns assistant_error", () => {
+    const h = createHarness();
+    const sfile = join(h.dir, "error.jsonl");
+    writeFileSync(sfile, jsonl(userMsg("fail"), assistantMsg("error", "", { errorMessage: "upstream failure" })));
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "16", working: false, quiet_ms: 500, omp_session_file: sfile }] } },
+      ],
+    });
+
+    const res = runCmd([WATCH_SCRIPT, "16", "--mode", "omp", "--interval", "0.01", "--settle", "2", "--timeout", "5"], h.env);
+    expect(res.code).toBe(0);
+    const out = parseJson(res.stdout);
+    expect(out.status).toBe("assistant_error");
+    expect(out.last_stop_reason).toBe("error");
+  });
+
+  test("exited pane returns exited", () => {
+    const h = createHarness();
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "17", exited: 0, working: false, quiet_ms: 100 }] } },
+      ],
+    });
+
+    const res = runCmd([WATCH_SCRIPT, "17", "--mode", "auto", "--interval", "0.01", "--settle", "2", "--timeout", "5"], h.env);
+    expect(res.code).toBe(0);
+    const out = parseJson(res.stdout);
+    expect(out.status).toBe("exited");
+    expect(out.exited).toBe(0);
+  });
+
+  test("missing pane across consecutive polls returns gone", () => {
+    const h = createHarness();
+    h.setTernConfig({
+      inspect_steps: [{ response: { panes: [] } }],
+    });
+
+    const res = runCmd([WATCH_SCRIPT, "18", "--mode", "auto", "--interval", "0.01", "--settle", "2", "--timeout", "5"], h.env);
+    expect(res.code).toBe(0);
+    const out = parseJson(res.stdout);
+    expect(out.status).toBe("gone");
+    expect(h.ternCalls().length).toBe(6);
+  });
+
+  test("timeout returns status timeout and exit code 124", () => {
+    const h = createHarness();
+    const sfile = join(h.dir, "timeout.jsonl");
+    writeFileSync(sfile, jsonl(userMsg("still working")));
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "19", working: true, quiet_ms: 0, omp_session_file: sfile }] } },
+      ],
+    });
+
+    const res = runCmd([WATCH_SCRIPT, "19", "--mode", "omp", "--interval", "0.01", "--settle", "2", "--timeout", "0.06"], h.env);
+    expect(res.code).toBe(124);
+    const out = parseJson(res.stdout);
+    expect(out.status).toBe("timeout");
+  });
+});
+
+describe("raft-wake-on-idle.sh", () => {
+  test("legacy forwarder executes new watcher and schedules raft reminder with pane status title", () => {
+    const h = createHarness();
+    const sfile = join(h.dir, "wake.jsonl");
+    writeFileSync(sfile, jsonl(userMsg("build"), assistantMsg("stop", "build succeeded")));
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "25", working: false, quiet_ms: 500, omp_session_file: sfile }] } },
+      ],
+    });
+
+    const env = {
+      ...h.env,
+      TERN_WAKE_INTERVAL: "0.01",
+      TERN_WAKE_TIMEOUT: "5",
+    };
+    const res = runCmd([LEGACY_WAKE_SCRIPT, "25", "msg-anchor-7", "chan-42", "nightly test run"], env);
+    expect(res.code).toBe(0);
+    expect(res.stdout).toContain("pane 25 -> done");
+
+    const raftCalls = h.raftCalls();
+    expect(raftCalls.length).toBe(1);
+    expect(raftCalls[0]).toEqual([
+      "reminder",
+      "schedule",
+      "--delay-seconds",
+      "1",
+      "--message-id",
+      "msg-anchor-7",
+      "--channel",
+      "chan-42",
+      "--title",
+      "pane 25 -> done: nightly test run",
+    ]);
+  });
+});
+
+describe("tern-omp", () => {
+  test("start launches tern new session with omp --no-title @prompt and writes state json", () => {
+    const h = createHarness();
+    const cwd = join(h.dir, "work");
+    mkdirSync(cwd, { recursive: true });
+    const promptFile = join(h.dir, "prompt.md");
+    writeFileSync(promptFile, "implement feature");
+    h.setTernConfig({
+      new_session_response: { block: "77", session: "sess-77" },
+    });
+
+    const res = runCmd(
+      [TERN_OMP_SCRIPT, "start", "--name", "dev-worker", "--cwd", cwd, "--prompt-file", promptFile, "--state-dir", h.stateDir],
+      h.env,
+    );
+    expect(res.code).toBe(0);
+    const out = parseJson(res.stdout);
+    expect(out.ok).toBe(true);
+    expect(out.block).toBe("77");
+    expect(out.session_id).toBe("sess-77");
+
+    const stateFile = join(h.stateDir, "77.json");
+    expect(existsSync(stateFile)).toBe(true);
+    const state = parseJson(readFileSync(stateFile, "utf8"));
+    expect(state.block).toBe("77");
+    expect(state.session_id).toBe("sess-77");
+    expect(state.baseline_users).toBe(0);
+
+    expect(h.ternCalls()[0]).toEqual([
+      "new",
+      "session",
+      "dev-worker",
+      "--cwd",
+      resolve(cwd),
+      "--keep-open",
+      "--json",
+      "--",
+      "omp",
+      "--no-title",
+      `@${resolve(promptFile)}`,
+    ]);
+  });
+
+  test("send uses paste for small files, file_pointer for >4KB files, and errors cleanly on missing file", () => {
+    const h = createHarness();
+    const sfile = join(h.dir, "send-session.jsonl");
+    writeFileSync(sfile, jsonl(userMsg("turn 1"), assistantMsg("stop", "reply 1")));
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "78", working: false, quiet_ms: 1000, omp_session_file: sfile }] } },
+      ],
+    });
+
+    const smallFile = join(h.dir, "small.md");
+    writeFileSync(smallFile, "small prompt content");
+    const smallRes = runCmd([TERN_OMP_SCRIPT, "send", "78", smallFile, "--state-dir", h.stateDir], h.env);
+    expect(smallRes.code).toBe(0);
+    const smallOut = parseJson(smallRes.stdout);
+    expect(smallOut.ok).toBe(true);
+    expect(smallOut.mode).toBe("paste");
+    expect(smallOut.baseline_users).toBe(1);
+
+    const savedState = parseJson(readFileSync(join(h.stateDir, "78.json"), "utf8"));
+    expect(savedState.baseline_users).toBe(1);
+
+    const smallCalls = h.ternCalls();
+    expect(smallCalls[1]).toEqual(["send", "78", "paste", "small prompt content", "--json"]);
+    expect(smallCalls[2]).toEqual(["send", "78", "keys", "Return", "--json"]);
+
+    h.resetLogs();
+    const largeFile = join(h.dir, "large.md");
+    const largeBody = "A".repeat(4200);
+    writeFileSync(largeFile, largeBody);
+    const largeRes = runCmd([TERN_OMP_SCRIPT, "send", "78", "--prompt-file", largeFile, "--state-dir", h.stateDir], h.env);
+    expect(largeRes.code).toBe(0);
+    const largeOut = parseJson(largeRes.stdout);
+    expect(largeOut.ok).toBe(true);
+    expect(largeOut.mode).toBe("file_pointer");
+    expect(largeOut.bytes).toBe(4200);
+
+    const largeCalls = h.ternCalls();
+    expect(largeCalls[1][0]).toBe("send");
+    expect(largeCalls[1][1]).toBe("78");
+    expect(largeCalls[1][2]).toBe("paste");
+    expect(largeCalls[1][3]).toContain(resolve(largeFile));
+    expect(largeCalls[1][3]).not.toContain(largeBody);
+    expect(largeCalls[2]).toEqual(["send", "78", "keys", "Return", "--json"]);
+
+    const missingPath = join(h.dir, "does-not-exist.md");
+    const missingRes = runCmd([TERN_OMP_SCRIPT, "send", "78", missingPath, "--state-dir", h.stateDir], h.env);
+    expect(missingRes.code).toBe(1);
+    const missingErr = parseJson(missingRes.stderr);
+    expect(missingErr.ok).toBe(false);
+    expect(String(missingErr.error)).toContain("prompt file not found");
+  });
+
+  test("status aggregates working, waiting_async, blocked_ask, idle_done, idle_aborted and foreground_process", () => {
+    const h = createHarness();
+    const sfile = join(h.dir, "status.jsonl");
+    const fg = { pid: 5555, name: "omp", command: "omp --no-title" };
+
+    const checkStatus = (pane: Record<string, unknown>, content: string) => {
+      writeFileSync(sfile, content);
+      h.setTernConfig({
+        inspect_steps: [{ response: { panes: [{ pane: "79", omp_session_file: sfile, ...pane }] } }],
+        process_response: fg,
+      });
+      const res = runCmd([TERN_OMP_SCRIPT, "status", "79", "--state-dir", h.stateDir], h.env);
+      expect(res.code).toBe(0);
+      return parseJson(res.stdout);
+    };
+
+    const workingOut = checkStatus({ working: true, quiet_ms: 100 }, jsonl(userMsg("go")));
+    expect(workingOut.state).toBe("working");
+    expect(workingOut.foreground_process).toEqual(fg);
+
+    const asyncOut = checkStatus(
+      { working: false, quiet_ms: 5000 },
+      jsonl(
+        userMsg("bg"),
+        assistantToolUse([{ id: "bg-1", name: "bash" }]),
+        asyncToolResult("bg-1", "j-1", "bash", "running"),
+        assistantMsg("stop", "waiting"),
+      ),
+    );
+    expect(asyncOut.state).toBe("waiting_async");
+    expect((asyncOut.pending_jobs as unknown[]).length).toBe(1);
+
+    const askOut = checkStatus(
+      { working: true, quiet_ms: 6000 },
+      jsonl(userMsg("choose"), assistantToolUse([{ id: "ask-7", name: "ask" }])),
+    );
+    expect(askOut.state).toBe("blocked_ask");
+    expect(askOut.blocked_ask).toBe(true);
+
+    const doneOut = checkStatus(
+      { working: false, quiet_ms: 2000 },
+      jsonl(userMsg("finish"), assistantMsg("stop", "all done")),
+    );
+    expect(doneOut.state).toBe("idle_done");
+
+    const abortedOut = checkStatus(
+      { working: false, quiet_ms: 2000 },
+      jsonl(userMsg("interrupt"), assistantMsg("aborted", "stopped")),
+    );
+    expect(abortedOut.state).toBe("idle_aborted");
+  });
+
+  test("wait returns last_assistant_text on done and exit 124 with diagnostics on timeout", () => {
+    const h = createHarness();
+    const sfile = join(h.dir, "wait.jsonl");
+    writeFileSync(sfile, jsonl(userMsg("solve"), assistantMsg("stop", "final answer 42")));
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "80", working: true, quiet_ms: 0, omp_session_file: sfile }] } },
+        { response: { panes: [{ pane: "80", working: false, quiet_ms: 200, omp_session_file: sfile }] } },
+        { response: { panes: [{ pane: "80", working: false, quiet_ms: 400, omp_session_file: sfile }] } },
+      ],
+    });
+
+    const okRes = runCmd(
+      [TERN_OMP_SCRIPT, "wait", "80", "--interval", "0.01", "--settle", "2", "--timeout", "5", "--state-dir", h.stateDir],
+      h.env,
+    );
+    expect(okRes.code).toBe(0);
+    const okOut = parseJson(okRes.stdout);
+    expect(okOut.ok).toBe(true);
+    expect(okOut.status).toBe("done");
+    expect(okOut.last_assistant_text).toBe("final answer 42");
+
+    const timeoutFile = join(h.dir, "wait-timeout.jsonl");
+    writeFileSync(timeoutFile, jsonl(userMsg("hang")));
+    const fg = { pid: 8888, name: "cargo" };
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "80", working: true, quiet_ms: 100, omp_session_file: timeoutFile }] } },
+      ],
+      process_response: fg,
+      capture_response: { text: "compiling crate a\ncompiling crate b" },
+    });
+
+    const toRes = runCmd(
+      [TERN_OMP_SCRIPT, "wait", "80", "--interval", "0.01", "--settle", "2", "--timeout", "0.06", "--state-dir", h.stateDir],
+      h.env,
+    );
+    expect(toRes.code).toBe(124);
+    const toOut = parseJson(toRes.stdout);
+    expect(toOut.ok).toBe(false);
+    expect(toOut.status).toBe("timeout");
+    expect(toOut.surface_tail).toBe("compiling crate a\ncompiling crate b");
+    expect(toOut.foreground_process).toEqual(fg);
+  });
+
+  test("read returns last_assistant_text and recent_tools", () => {
+    const h = createHarness();
+    const sfile = join(h.dir, "read.jsonl");
+    writeFileSync(
+      sfile,
+      jsonl(
+        userMsg("inspect repo"),
+        assistantToolUse([
+          { id: "t1", name: "read" },
+          { id: "t2", name: "grep" },
+        ]),
+        assistantMsg("stop", "summary report"),
+      ),
+    );
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "81", working: false, quiet_ms: 500, omp_session_file: sfile }] } },
+      ],
+      capture_response: { text: "tail output" },
+    });
+
+    const res = runCmd([TERN_OMP_SCRIPT, "read", "81", "--state-dir", h.stateDir], h.env);
+    expect(res.code).toBe(0);
+    const out = parseJson(res.stdout);
+    expect(out.ok).toBe(true);
+    expect(out.last_assistant_text).toBe("summary report");
+    expect(out.recent_tools).toEqual([
+      { name: "read", id: "t1" },
+      { name: "grep", id: "t2" },
+    ]);
+    expect(out.surface_tail).toBe("tail output");
+  });
+
+  test("stop guards active work and pending_jobs, supports --force and --kill-session with state cleanup", () => {
+    const h = createHarness();
+    const sfile = join(h.dir, "stop.jsonl");
+    const stateFile = join(h.stateDir, "82.json");
+    writeFileSync(stateFile, JSON.stringify({ block: "82", session_id: "sess-82", session_name: "worker-82" }));
+
+    writeFileSync(sfile, jsonl(userMsg("busy")));
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "82", working: true, quiet_ms: 0, omp_session_file: sfile }] } },
+      ],
+    });
+    const busyRes = runCmd([TERN_OMP_SCRIPT, "stop", "82", "--state-dir", h.stateDir], h.env);
+    expect(busyRes.code).toBe(1);
+    const busyErr = parseJson(busyRes.stderr);
+    expect(busyErr.ok).toBe(false);
+    expect(busyErr.working).toBe(true);
+    expect(existsSync(stateFile)).toBe(true);
+
+    writeFileSync(
+      sfile,
+      jsonl(
+        userMsg("bg"),
+        assistantToolUse([{ id: "bg-2", name: "bash" }]),
+        asyncToolResult("bg-2", "j-2", "bash", "running"),
+        assistantMsg("stop", "running bg"),
+      ),
+    );
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "82", working: false, quiet_ms: 5000, omp_session_file: sfile }] } },
+      ],
+    });
+    const pendingRes = runCmd([TERN_OMP_SCRIPT, "stop", "82", "--state-dir", h.stateDir], h.env);
+    expect(pendingRes.code).toBe(1);
+    const pendingErr = parseJson(pendingRes.stderr);
+    expect(pendingErr.ok).toBe(false);
+    expect((pendingErr.pending_jobs as unknown[]).length).toBe(1);
+    expect(existsSync(stateFile)).toBe(true);
+
+    h.resetLogs();
+    const forceCloseRes = runCmd([TERN_OMP_SCRIPT, "stop", "82", "--force", "--state-dir", h.stateDir], h.env);
+    expect(forceCloseRes.code).toBe(0);
+    const forceCloseOut = parseJson(forceCloseRes.stdout);
+    expect(forceCloseOut.ok).toBe(true);
+    expect(forceCloseOut.action).toBe("close");
+    expect(h.ternCalls().some((call) => call[0] === "close" && call[1] === "82")).toBe(true);
+    expect(existsSync(stateFile)).toBe(false);
+
+    writeFileSync(stateFile, JSON.stringify({ block: "82", session_id: "sess-82", session_name: "worker-82" }));
+    writeFileSync(sfile, jsonl(userMsg("done"), assistantMsg("stop", "ok")));
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "82", working: false, quiet_ms: 3000, omp_session_file: sfile }] } },
+      ],
+    });
+    h.resetLogs();
+    const killRes = runCmd([TERN_OMP_SCRIPT, "stop", "82", "--kill-session", "--state-dir", h.stateDir], h.env);
+    expect(killRes.code).toBe(0);
+    const killOut = parseJson(killRes.stdout);
+    expect(killOut.ok).toBe(true);
+    expect(killOut.action).toBe("kill_session");
+    expect(killOut.session).toBe("sess-82");
+    expect(h.ternCalls().some((call) => call[0] === "kill" && call[1] === "session" && call[2] === "sess-82")).toBe(
+      true,
+    );
+    expect(existsSync(stateFile)).toBe(false);
+  });
+});
