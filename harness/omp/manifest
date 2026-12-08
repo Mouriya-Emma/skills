@@ -47,6 +47,11 @@ ssot-write-deploy
 ssot-write-level
 tern
 tern-orchestration
+test-audit
+test-model-replay
+test-structural-contract
+test-trace-invariant
+testing
 twitter-cli
 windows
 wp-outline-build
