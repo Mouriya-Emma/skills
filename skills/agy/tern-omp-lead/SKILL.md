@@ -55,10 +55,10 @@ description: >-
 |---|---|---|
 | `start` | `tern-omp start --name <sess> --cwd <dir> [--prompt-file <file>] [--idle] [--state-dir /tmp/tern-omp-state] [--window <key>] [-- omp-args...]` | 以 `tern new session ... --keep-open --json -- omp --no-title [omp-args...] [@<abs_file>]` 原生启动并记录 `<state-dir>/<block>.json`（`baseline_users: 0`）。未传 `--idle` 时必须传存在的 `--prompt-file`。返回 `{ok, session_name, session_id, block, baseline_users, state_file}`。 |
 | `send` | `tern-omp send <block> [--prompt-file] <file> [--raw-paste] [--state-dir /tmp/tern-omp-state]` | **必须传已存在的文件路径**（禁传裸字符串）。先采样最新 `user_count` 更新 `baseline_users`；文件 `<= 4096` 字节或传 `--raw-paste` 时 `paste` + 0.4s + `Return`；超过 4096 字节自动发送短指令令 OMP 读取绝对路径文件（`mode: "file_pointer"`）。 |
-| `status` | `tern-omp status <block> [--state-dir /tmp/tern-omp-state]` | 非阻塞聚合 `tern inspect`、`tern process` 与实时 `omp_session_file` JSONL。返回 `present`、`exited`、`working`、`quiet_ms`、`omp_session_file`、`session_file_exists`、`user_count`、`baseline_users`、`last_stop_reason`、`pending_jobs`、`blocked_ask`、`foreground_process` 与综合 `state`。 |
-| `wait` | `tern-omp wait <block> [--timeout 1200] [--interval 5] [--settle 2] [--max-chars 12000] [--surface-lines 80] [--state-dir /tmp/tern-omp-state]` | 双权威源四重判停等待器。返回含 `status` 与 `last_assistant_text` 的 JSON；异常、超时或空文本时自动附带 `surface_tail` 与 `foreground_process`。退出码：正常终态/阻塞为 `0`，超时为 `124`，`inspect_failed` 为 `2`。 |
-| `read` | `tern-omp read <block> [--max-chars 16000] [--surface-lines 80] [--no-surface]` | 读取结构化 pane 信息、`last_assistant_text`、最近 5 次工具调用 `recent_tools`、`pending_jobs`、`blocked_ask` 与可选 `surface_tail`。 |
-| `stop` | `tern-omp stop <block> [--force] [--kill-session] [--state-dir /tmp/tern-omp-state]` | **内置防误杀护栏**：若 `working == true` 或 `pending_jobs` 非空且未传 `--force`，直接报错拒绝（exit 1）。默认执行精确 `tern close <block>`；传 `--kill-session` 按 state 文件保存的精确 `session_id` 关闭整会话并清理 state 文件。 |
+| `status` | `tern-omp status <block> [--state-dir /tmp/tern-omp-state]` | 非阻塞聚合 `tern inspect`、`tern process` 与实时 JSONL，返回 `present`、`exited`、`working`、`quiet_ms`、`omp_session_file`、`session_file_exists`、`user_count`、`baseline_users`、`last_stop_reason`、`error_message`、`last_event_at`、`pending_jobs`、`blocked_ask`、`foreground_process` 与 `state`。 |
+| `wait` | `tern-omp wait <block> [--timeout 1200] [--interval 5] [--settle 2] [--max-chars 12000] [--surface-lines 80] [--state-dir /tmp/tern-omp-state]` | 双权威源判停等待器。返回含 `status`、`state_file_found`、`error_message`、`last_event_at`、`last_assistant_text` 的 JSON；超时、`pending_jobs` 非空或异常早退时附带 `recent_tools`、`surface_tail`、`foreground_process`（`provider_refusal`/`assistant_error` 置空 `last_assistant_text`）。退出码：终态/阻塞 `0`，超时 `124`，`inspect_failed` 为 `2`。 |
+| `read` | `tern-omp read <block> [--max-chars 16000] [--surface-lines 80] [--no-surface]` | 读取结构化 pane 信息、`last_assistant_text`、`error_message`、`last_event_at`、近 5 次 `recent_tools`、`pending_jobs`、`blocked_ask` 与可选 `surface_tail`。 |
+| `stop` | `tern-omp stop <block> [--force] [--kill-session] [--state-dir /tmp/tern-omp-state]` | **防误杀护栏**：`working == true` 或 `pending_jobs` 非空且无 `--force` 时拒绝（exit 1）。默认 `tern close <block>`；`--kill-session` 按 `session_id` 关整会话并删 state 文件，返回 `state_file_found`。**禁用静默无效的 `tern session kill`**（`tern` 按 `[DIR]` 静默忽略并 exit 0 致僵尸会话占配额），一律用 `tern-omp stop <block> --kill-session` 并核验 `{"ok": true}`，兜底为 `tern kill session <session_id>`。 |
 
 ### 3.2 AGY 标准非阻塞调用模板
 
@@ -102,7 +102,7 @@ BLOCK=$(printf '%s' "$START_JSON" | python3 -c 'import json,sys; print(json.load
 
 4. **分层异步看护（禁双重轮询、禁参数倒挂、禁递减短定时）**
    - `run_command` 跑 `tern-omp wait` 时，`WaitMsBeforeAsync` 设 `500`，`NotificationTimeoutSeconds` 必须 `>= wait --timeout`（建议 `1500` 配 `1200` 或 `1800` 配 `1500`）。
-   - 模式 C 中只有 L2 Worker 持有并运行 `tern-omp`；**L1 Coordinator 严禁自己周期性跑 `tern ls`/`tern inspect` 重复盯盘，也严禁设置越缩越短的 `schedule` 定时器**（如 480s→420s→360s→300s）。L1 仅通过 `swarm_wait` 等待 L2 的 `@coordinator [done]`，如需兜底定时器须设 `DurationSeconds >= 1800` 且 `TimerCondition: "any"`。
+   - 模式 C 中只有 L2 Worker 持有并运行 `tern-omp`；**L1 Coordinator 严禁自己周期性跑 `tern ls`/`tern inspect` 重复盯盘，也严禁设置越缩越短的 `schedule` 定时器**（如 480s→420s→360s→300s）。L1 仅通过 `swarm_wait` 等待 L2 的 `@coordinator [done]`，如需兜底定时器须设 `DurationSeconds >= 1800` 且 `TimerCondition: "any"`；若同轮因 Stop Hook 唤醒导致旧 `TimerCondition: "any"` 定时器仍在运行，重设前必须先用 `manage_task` 检查并取消旧定时器，避免 `conflicting early termination condition "any"` 报错。
 
 5. **Worktree 隔离与 `omp_session_file` 实时重读**
    所有并行写手必须各自拥有独立 repo 或 `git worktree`。OMP 创建 worktree 时会通过 `session-move` 动态变更 `omp_session_file` 路径，且冷启动首轮落盘前路径非空但磁盘文件尚未生成；`tern-omp` 每次轮询均实时重读 `tern inspect --json` 的最新 `omp_session_file` 并先判文件存在，切勿把首次读到的旧文件路径写死缓存。
@@ -116,13 +116,14 @@ BLOCK=$(printf '%s' "$START_JSON" | python3 -c 'import json,sys; print(json.load
 8. **独立实跑验收铁律（不采信 OMP 自述）**
    OMP 返回 `done` 仅代表其自认为完成。Worker 必须亲自在目标 worktree/环境中实跑关键验证（`git status` / `git diff`、单元或集成测试、二进制版本输出、`gh pr view` checks 状态、服务健康检查），全部核实通过后才可向 Coordinator 汇报 `[done]`。
 
-9. **最小破坏三级恢复（Steer → Interrupt → `--restore`）**
+9. **最小破坏三级恢复（Steer → Interrupt → `--restore`）与安全拒绝处置**
    - **一级 Steer**：`blocked_ask`、方向跑偏或内部子代理久无收敛，先写简短纠偏文件经 `tern-omp send <BLOCK> <file>` 注入。
    - **二级 Interrupt**：前台工具进程卡死，先用 `tern process <BLOCK> --json` 核实，再发 `tern send <BLOCK> keys Escape` 或 `Ctrl-c`，确认回稳后补发文件继续。
    - **三级 Restore**：`omp` 异常退出（`exited != null`）时，保留原 worktree，用 `tern-omp start --name <new> --cwd <worktree> --prompt-file <resume.md> -- --restore <omp_session_file>` 无损断点续跑。
+   - **`provider_refusal` / `assistant_stop_error`**：严禁在已触发安全拒绝的旧会话上重复敏感词做 `send` steer，也不要覆盖原 `-a.md` prompt 文件；应改写去敏规格新建 `-b.md`，关闭旧会话后重启干净会话。
 
-10. **波次清理与常驻巡检防膨胀**
-    单任务验收完毕立即 `tern-omp stop <BLOCK> --kill-session` 释放窗格；整波次收口后 `swarm{action: "kill"}` 回收 L2 Worker，保持同批活跃 OMP `<= 4` 路。对于常驻 `cron` 巡检会话，每轮唤醒开头先执行 `swarm{action: "status"}` 清理上轮异常残留的 worker，结合 `tern inspect --json` 区分活跃运行中的 `omp_session_file` 与真实异常，并在多轮累积后执行 `/compact` 防上下文膨胀。
+10. **波次清理、配额收口核验与常驻巡检防膨胀**
+    单任务验收完毕立即执行 `tern-omp stop <BLOCK> --kill-session` 并核验返回 `{"ok": true}`（**禁用静默无效的 `tern session kill`**，兜底用 `tern kill session <session_id>`）。L2 Worker 汇报 `@coordinator [done]` 时须附 `tern-omp stop` JSON 回执；Coordinator 计入完成前核对无泄漏僵尸窗格，保持活跃 OMP `<= 4` 路，整波次收口后 `swarm{action: "kill"}` 回收 Worker。常驻 `cron` 巡检会话每轮开头先 `swarm{action: "status"}` 清理异常残留 worker，结合 `tern inspect --json` 区分活跃会话与异常，多轮累积后 `/compact` 防膨胀。
 
 ---
 
@@ -158,17 +159,17 @@ Coordinator 调用 `swarm{action: "add", name: "<worker-name>", brief: ...}` 时
 【执行与看护纪律】
 1. `start` 拿到 `block` 后，用 `run_command` 后台运行 `tern-omp wait <block> --timeout 1200 --state-dir /tmp/<run>/state`，务必设 `WaitMsBeforeAsync: 500` 且 `NotificationTimeoutSeconds: 1500`，启动后结束本轮等待唤醒。
 2. 若返回 `status: "timeout"`，先跑 `tern-omp status <block>` 与 `tern-omp read <block>` 核查 `working`、`pending_jobs` 与 `foreground_process`，再决定继续 `wait` 或写文件 `send` 纠偏；**严禁在未确认停止时盲目 `stop`**。
-3. 若返回 `blocked_ask` / `assistant_error` / `exited`，按三级恢复（`send` 纠偏 → `Escape`/`Ctrl-c` → `--restore`）处理，必要时上报 `@coordinator`。
+3. 若返回 `blocked_ask` / `assistant_error` / `exited`，按三级恢复（`send` 纠偏 → `Escape`/`Ctrl-c` → `--restore`）处理；若返回 `provider_refusal`（或因安全拒绝触发 `assistant_error`），**严禁在原会话 steer 或覆盖 `-a.md`**，须去敏改写新建 `-b.md` 并关闭旧会话后重启干净会话，必要时上报 `@coordinator`。
 
 【独立验收与收口】
 OMP 报 `done` 后，不要采信其自述，亲自实跑：
 - `<验收命令 1，例如 git -C <worktree> status && git -C <worktree> diff --stat>`
 - `<验收命令 2，例如测试命令 / gh pr view / 健康检查>`
-全部通过后执行 `tern-omp stop <block> --kill-session --state-dir /tmp/<run>/state`，再在消息板汇报 `@coordinator [done]` 及实测证据。
+全部通过后执行 `tern-omp stop <block> --kill-session --state-dir /tmp/<run>/state`（**严禁使用静默无效的 `tern session kill`**，兜底为 `tern kill session <session_id>`），核验 `{"ok": true}` 后在消息板汇报 `@coordinator [done]`，并附实测证据与 `tern-omp stop` JSON 回执供 Coordinator 核验无僵尸窗格泄漏。
 ```
 
 ---
 
 ## 6. 深度参考与排障速查
 
-JSONL 事件字段细节（TTSR `aborted`、`details.async` 后台作业账本、`session-move` 路径迁移）、全部 8 个 `wait` 返回 `status` 与 8 个 `status` 综合态处置表、以及三级恢复与常见故障排查命令，见 [references/omp-jsonl-and-recovery.md](references/omp-jsonl-and-recovery.md)。
+JSONL 事件字段细节（TTSR `aborted`、`provider_refusal` / `assistant_stop_error`、`details.async` 后台作业账本、`session-move` 路径迁移）、全部 9 个 `wait` 返回 `status` 与 10 个 `status` 综合态处置表、以及三级恢复与常见故障排查命令，见 [references/omp-jsonl-and-recovery.md](references/omp-jsonl-and-recovery.md)。
