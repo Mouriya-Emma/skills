@@ -1,0 +1,919 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+
+DEFAULT_STATE_DIR = "/tmp/tern-omp-state"
+PASTE_BYTE_LIMIT = 4096
+TERMINAL_STOP_REASONS = ("stop", "length", "error")
+DONE_ASYNC_STATES = ("completed", "failed", "cancelled", "canceled", "done", "error")
+
+
+class JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        sys.stderr.write(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": message,
+                    "usage": self.format_usage().strip(),
+                },
+                ensure_ascii=False,
+            )
+            + "\n"
+        )
+        sys.exit(2)
+
+
+def emit_json(payload, stream=sys.stdout):
+    stream.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    stream.flush()
+
+
+def fail_json(message, code=1, extra=None):
+    payload = {"ok": False, "error": message}
+    if extra:
+        payload.update(extra)
+    emit_json(payload, stream=sys.stderr)
+    sys.exit(code)
+
+
+def run_tern(args):
+    try:
+        return subprocess.run(
+            ["tern"] + list(args),
+            capture_output=True,
+            text=True,
+        )
+    except OSError as exc:
+        return subprocess.CompletedProcess(
+            ["tern"] + list(args),
+            127,
+            "",
+            str(exc),
+        )
+
+
+def with_window(args, window):
+    result = list(args)
+    if window is not None:
+        result.extend(["--window", window])
+    return result
+
+
+def state_path(state_dir, block):
+    return os.path.join(state_dir, f"{block}.json")
+
+
+def load_state(state_dir, block):
+    path = state_path(state_dir, block)
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_state(state_dir, block, state):
+    os.makedirs(state_dir, exist_ok=True)
+    path = state_path(state_dir, block)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(state, fh, ensure_ascii=False, indent=2)
+    return path
+
+
+def resolve_window(arg_window, state):
+    if arg_window is not None:
+        return arg_window
+    saved = state.get("window")
+    return saved if isinstance(saved, str) else None
+
+
+def inspect_all(window=None):
+    proc = run_tern(with_window(["inspect", "--json"], window))
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"tern inspect exited {proc.returncode}").strip()
+        return None, False, err
+    try:
+        data = json.loads(proc.stdout)
+    except Exception as exc:
+        return None, False, f"invalid JSON from tern inspect: {exc}"
+    if not isinstance(data, dict):
+        return None, False, "unexpected JSON root from tern inspect"
+    return data, True, None
+
+
+def find_pane_in_inspect(data, block):
+    target = str(block)
+    for pane in data.get("panes") or []:
+        if not isinstance(pane, dict):
+            continue
+        pid = pane.get("pane")
+        if pid is None:
+            pid = pane.get("block")
+        if pid is not None and str(pid) == target:
+            return pane
+    return None
+
+
+def find_session_in_inspect(data, block):
+    target = str(block)
+    for sess in data.get("sessions") or []:
+        if not isinstance(sess, dict):
+            continue
+        for tab in sess.get("tabs") or []:
+            if not isinstance(tab, dict):
+                continue
+            for blk in tab.get("blocks") or []:
+                if not isinstance(blk, dict):
+                    continue
+                bid = blk.get("id")
+                if bid is None:
+                    bid = blk.get("pane")
+                if bid is not None and str(bid) == target:
+                    if sess.get("id") is not None:
+                        return str(sess.get("id"))
+                    if sess.get("name") is not None:
+                        return str(sess.get("name"))
+    return None
+
+
+def inspect_pane(block, window=None):
+    data, ok, err = inspect_all(window=window)
+    if not ok:
+        return None, False, err, None
+    return find_pane_in_inspect(data, block), True, None, data
+
+
+def get_foreground_process(block, window=None):
+    proc = run_tern(with_window(["process", str(block), "--json"], window))
+    if proc.returncode != 0:
+        return None
+    try:
+        data = json.loads(proc.stdout)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def get_surface_tail(block, surface_lines, window=None):
+    proc = run_tern(
+        with_window(["capture", str(block), "--surfaces", "--scrollback", "--json"], window)
+    )
+    if proc.returncode != 0:
+        return ""
+    text = proc.stdout
+    try:
+        data = json.loads(proc.stdout)
+        if isinstance(data, dict) and isinstance(data.get("text"), str):
+            text = data["text"]
+    except Exception:
+        pass
+    lines = text.splitlines()
+    if surface_lines > 0 and len(lines) > surface_lines:
+        lines = lines[-surface_lines:]
+    return "\n".join(lines)
+
+
+def empty_parsed():
+    return {
+        "exists": False,
+        "user_count": 0,
+        "last_role": None,
+        "last_stop_reason": None,
+        "pending_jobs": [],
+        "blocked_ask": False,
+        "ask_tool_call_ids": [],
+        "last_assistant_text": "",
+        "error_message": None,
+        "recent_tools": [],
+    }
+
+
+def extract_text_from_content(content):
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                txt = item.get("text")
+                if isinstance(txt, str) and txt:
+                    parts.append(txt)
+        return "\n".join(parts).strip()
+    return ""
+
+
+def parse_session_jsonl(session_file, max_chars=None):
+    if not session_file or not os.path.isfile(session_file):
+        return empty_parsed()
+
+    user_count = 0
+    last_role = None
+    last_stop_reason = None
+    pending_jobs = {}
+    open_asks = {}
+    last_assistant_text = ""
+    error_message = None
+    recent_tools = []
+
+    try:
+        with open(session_file, "r", encoding="utf-8", errors="replace") as fh:
+            for idx, line in enumerate(fh):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                etype = entry.get("type")
+                if etype == "custom" and entry.get("customType") == "job_result":
+                    data = entry.get("data")
+                    if isinstance(data, dict):
+                        tc_id = data.get("toolCallId")
+                        job_id = data.get("jobId")
+                        if tc_id is not None:
+                            pending_jobs.pop(str(tc_id), None)
+                        if job_id is not None:
+                            to_drop = [
+                                key
+                                for key, val in pending_jobs.items()
+                                if key == str(job_id) or val.get("jobId") == job_id
+                            ]
+                            for key in to_drop:
+                                pending_jobs.pop(key, None)
+                    continue
+
+                if etype != "message":
+                    continue
+                msg = entry.get("message")
+                if not isinstance(msg, dict):
+                    continue
+                role = msg.get("role")
+                if role == "user":
+                    user_count += 1
+                    last_role = "user"
+                    last_stop_reason = None
+                    error_message = None
+                    open_asks.clear()
+                elif role == "assistant":
+                    last_role = "assistant"
+                    sr = msg.get("stopReason")
+                    last_stop_reason = sr if isinstance(sr, str) else None
+                    if sr == "error" and isinstance(msg.get("errorMessage"), str):
+                        error_message = msg.get("errorMessage")
+                    elif sr != "error":
+                        error_message = None
+                    content = msg.get("content")
+                    text = extract_text_from_content(content)
+                    if text:
+                        last_assistant_text = text
+                    if isinstance(content, list):
+                        for item in content:
+                            if not isinstance(item, dict):
+                                continue
+                            if item.get("type") == "toolCall":
+                                tc_name = item.get("name")
+                                tc_id = item.get("id")
+                                if tc_name:
+                                    recent_tools.append({"name": tc_name, "id": tc_id})
+                                if tc_name == "ask" and sr != "aborted":
+                                    ask_key = str(tc_id) if tc_id is not None else f"ask-{idx}"
+                                    open_asks[ask_key] = True
+                elif role == "toolResult":
+                    last_role = "toolResult"
+                    tc_id = msg.get("toolCallId")
+                    if tc_id is not None:
+                        open_asks.pop(str(tc_id), None)
+                    elif msg.get("toolName") == "ask":
+                        open_asks.clear()
+                    details = msg.get("details")
+                    if isinstance(details, dict):
+                        async_info = details.get("async")
+                        if isinstance(async_info, dict):
+                            astate = async_info.get("state")
+                            key = (
+                                str(tc_id)
+                                if tc_id is not None
+                                else str(async_info.get("jobId") or f"async-{idx}")
+                            )
+                            if astate == "running":
+                                pending_jobs[key] = {
+                                    "toolCallId": tc_id,
+                                    "toolName": msg.get("toolName"),
+                                    "jobId": async_info.get("jobId"),
+                                    "type": async_info.get("type"),
+                                }
+                            elif astate in DONE_ASYNC_STATES:
+                                pending_jobs.pop(key, None)
+    except OSError:
+        return empty_parsed()
+
+    if max_chars is not None and max_chars > 0 and len(last_assistant_text) > max_chars:
+        last_assistant_text = last_assistant_text[-max_chars:]
+
+    return {
+        "exists": True,
+        "user_count": user_count,
+        "last_role": last_role,
+        "last_stop_reason": last_stop_reason,
+        "pending_jobs": list(pending_jobs.values()),
+        "blocked_ask": len(open_asks) > 0,
+        "ask_tool_call_ids": list(open_asks.keys()),
+        "last_assistant_text": last_assistant_text,
+        "error_message": error_message,
+        "recent_tools": recent_tools,
+    }
+
+
+def is_ask_blocked(parsed, working, quiet_ms):
+    if not parsed["blocked_ask"]:
+        return False
+    if not working:
+        return True
+    return quiet_ms is not None and quiet_ms >= 5000
+
+
+def compute_state(pane, parsed, baseline_users):
+    if pane is None:
+        return "gone"
+    if pane.get("exited") is not None:
+        return "exited"
+    working = bool(pane.get("working", False))
+    quiet_ms = pane.get("quiet_ms")
+    if is_ask_blocked(parsed, working, quiet_ms):
+        return "blocked_ask"
+    if working:
+        return "working"
+    if len(parsed["pending_jobs"]) > 0:
+        return "waiting_async"
+    if parsed["blocked_ask"]:
+        return "blocked_ask"
+    if parsed["last_role"] == "assistant" and parsed["last_stop_reason"] == "aborted":
+        return "idle_aborted"
+    if (
+        parsed["user_count"] > baseline_users
+        and parsed["last_role"] == "assistant"
+        and parsed["last_stop_reason"] in TERMINAL_STOP_REASONS
+    ):
+        return "idle_done"
+    return "idle"
+
+
+def cmd_start(args):
+    abs_cwd = os.path.abspath(args.cwd)
+    if not os.path.isdir(abs_cwd):
+        fail_json(f"cwd directory does not exist: {abs_cwd}")
+
+    abs_prompt = None
+    if not args.idle:
+        if not args.prompt_file:
+            fail_json("--prompt-file is required unless --idle is specified")
+        abs_prompt = os.path.abspath(args.prompt_file)
+        if not os.path.isfile(abs_prompt):
+            fail_json(f"prompt file not found: {abs_prompt}")
+    elif args.prompt_file:
+        fail_json("cannot combine --idle with --prompt-file")
+
+    extra_omp_args = list(args.omp_args or [])
+    if extra_omp_args and extra_omp_args[0] == "--":
+        extra_omp_args = extra_omp_args[1:]
+
+    tern_args = ["new", "session", args.name, "--cwd", abs_cwd]
+    if args.window is not None:
+        tern_args.extend(["--window", args.window])
+    tern_args.extend(["--keep-open", "--json", "--", "omp", "--no-title"])
+    tern_args.extend(extra_omp_args)
+    if abs_prompt is not None:
+        tern_args.append(f"@{abs_prompt}")
+
+    proc = run_tern(tern_args)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"tern new session exited {proc.returncode}").strip()
+        fail_json(f"failed to start session: {err}")
+
+    try:
+        created = json.loads(proc.stdout)
+    except Exception as exc:
+        fail_json(f"invalid JSON from tern new session: {exc}")
+
+    if not isinstance(created, dict):
+        fail_json("unexpected JSON response from tern new session")
+
+    raw_block = created.get("block")
+    if raw_block is None:
+        raw_block = created.get("pane")
+    if raw_block is None:
+        fail_json("tern new session response missing block id", extra={"raw": created})
+
+    block_str = str(raw_block)
+    raw_session = created.get("session")
+    if raw_session is None:
+        raw_session = created.get("session_id")
+    session_id = str(raw_session) if raw_session is not None else None
+
+    state = {
+        "block": block_str,
+        "session_name": args.name,
+        "session_id": session_id,
+        "cwd": abs_cwd,
+        "window": args.window,
+        "started_at": int(time.time()),
+        "baseline_users": 0,
+    }
+    sfile_path = save_state(args.state_dir, block_str, state)
+
+    emit_json(
+        {
+            "ok": True,
+            "session_name": args.name,
+            "session_id": session_id,
+            "block": block_str,
+            "baseline_users": 0,
+            "state_file": sfile_path,
+        }
+    )
+
+
+def cmd_send(args):
+    if args.file and args.prompt_file:
+        fail_json("pass either positional <file> or --prompt-file <file>, not both")
+    target_file = args.prompt_file or args.file
+    if not target_file:
+        fail_json("prompt file path is required (write the prompt to a file first)")
+
+    abs_prompt = os.path.abspath(target_file)
+    if not os.path.isfile(abs_prompt):
+        fail_json(
+            f"prompt file not found: {target_file}; send requires a path to an existing file rather than inline text"
+        )
+
+    block_str = str(args.block)
+    state = load_state(args.state_dir, block_str)
+    window = resolve_window(args.window, state)
+
+    pane, inspect_ok, err, _ = inspect_pane(block_str, window=window)
+    if not inspect_ok:
+        fail_json(f"tern inspect failed: {err}", code=2)
+    if pane is None:
+        fail_json(f"pane not found: {block_str}")
+    if pane.get("exited") is not None:
+        fail_json(f"pane has already exited with code {pane.get('exited')}", extra={"exited": pane.get("exited")})
+
+    omp_session_file = pane.get("omp_session_file") or ""
+    parsed = parse_session_jsonl(omp_session_file)
+    baseline_users = parsed["user_count"]
+
+    state["block"] = block_str
+    state["baseline_users"] = baseline_users
+    state["sent_at"] = int(time.time())
+    if omp_session_file:
+        state["omp_session_file"] = omp_session_file
+    if window is not None:
+        state["window"] = window
+    sfile_path = save_state(args.state_dir, block_str, state)
+
+    with open(abs_prompt, "rb") as fh:
+        raw_bytes = fh.read()
+
+    if len(raw_bytes) <= PASTE_BYTE_LIMIT or args.raw_paste:
+        payload = raw_bytes.decode("utf-8", errors="replace")
+        mode = "paste"
+    else:
+        payload = f"请完整读取并执行任务文件：{abs_prompt}"
+        mode = "file_pointer"
+
+    paste_proc = run_tern(with_window(["send", block_str, "paste", payload, "--json"], window))
+    if paste_proc.returncode != 0:
+        err = (paste_proc.stderr or paste_proc.stdout or "tern send paste failed").strip()
+        fail_json(f"failed to paste payload: {err}")
+
+    time.sleep(0.4)
+
+    ret_proc = run_tern(with_window(["send", block_str, "keys", "Return", "--json"], window))
+    if ret_proc.returncode != 0:
+        err = (ret_proc.stderr or ret_proc.stdout or "tern send Return failed").strip()
+        fail_json(f"failed to send Return key: {err}")
+
+    emit_json(
+        {
+            "ok": True,
+            "block": block_str,
+            "prompt_file": abs_prompt,
+            "bytes": len(raw_bytes),
+            "mode": mode,
+            "baseline_users": baseline_users,
+            "state_file": sfile_path,
+        }
+    )
+
+
+def cmd_status(args):
+    block_str = str(args.block)
+    state = load_state(args.state_dir, block_str)
+    window = resolve_window(args.window, state)
+    baseline_users = int(state.get("baseline_users", 0))
+
+    pane, inspect_ok, err, _ = inspect_pane(block_str, window=window)
+    if not inspect_ok:
+        fail_json(f"tern inspect failed: {err}", code=2, extra={"status": "inspect_failed"})
+
+    if pane is None:
+        emit_json(
+            {
+                "ok": True,
+                "block": block_str,
+                "present": False,
+                "exited": None,
+                "working": False,
+                "quiet_ms": None,
+                "omp_session_file": None,
+                "session_file_exists": False,
+                "user_count": 0,
+                "baseline_users": baseline_users,
+                "last_stop_reason": None,
+                "pending_jobs": [],
+                "blocked_ask": False,
+                "foreground_process": None,
+                "state": "gone",
+            }
+        )
+        return
+
+    omp_session_file = pane.get("omp_session_file") or None
+    parsed = parse_session_jsonl(omp_session_file)
+    fg = get_foreground_process(block_str, window=window)
+    computed = compute_state(pane, parsed, baseline_users)
+
+    emit_json(
+        {
+            "ok": True,
+            "block": block_str,
+            "present": True,
+            "exited": pane.get("exited"),
+            "working": bool(pane.get("working", False)),
+            "quiet_ms": pane.get("quiet_ms"),
+            "omp_session_file": omp_session_file,
+            "session_file_exists": parsed["exists"],
+            "user_count": parsed["user_count"],
+            "baseline_users": baseline_users,
+            "last_stop_reason": parsed["last_stop_reason"],
+            "pending_jobs": parsed["pending_jobs"],
+            "blocked_ask": parsed["blocked_ask"],
+            "foreground_process": fg,
+            "state": computed,
+        }
+    )
+
+
+def cmd_wait(args):
+    block_str = str(args.block)
+    state = load_state(args.state_dir, block_str)
+    window = resolve_window(args.window, state)
+    baseline_users = (
+        args.baseline_users
+        if args.baseline_users is not None
+        else int(state.get("baseline_users", 0))
+    )
+
+    started = time.monotonic()
+    seen_work = False
+    done_streak = 0
+    idle_work_streak = 0
+    inspect_fails = 0
+    missing_streak = 0
+    last_sfile = state.get("omp_session_file") or ""
+    last_pane = None
+    last_parsed = empty_parsed()
+    last_err = None
+    status = "timeout"
+
+    while True:
+        pane, inspect_ok, err, _ = inspect_pane(block_str, window=window)
+        if not inspect_ok:
+            inspect_fails += 1
+            last_err = err
+            if inspect_fails >= 3:
+                status = "inspect_failed"
+                break
+        else:
+            inspect_fails = 0
+            if pane is None:
+                missing_streak += 1
+                if missing_streak >= 2:
+                    status = "gone"
+                    break
+            else:
+                missing_streak = 0
+                last_pane = pane
+                exited = pane.get("exited")
+                working = bool(pane.get("working", False))
+                quiet_ms = pane.get("quiet_ms")
+                sfile = pane.get("omp_session_file") or ""
+                if sfile:
+                    last_sfile = sfile
+                parsed = parse_session_jsonl(last_sfile, max_chars=args.max_chars)
+                last_parsed = parsed
+
+                if exited is not None:
+                    status = "exited"
+                    break
+
+                if is_ask_blocked(parsed, working, quiet_ms):
+                    status = "blocked_ask"
+                    break
+
+                if working:
+                    seen_work = True
+                    done_streak = 0
+                    idle_work_streak = 0
+                else:
+                    if len(parsed["pending_jobs"]) > 0:
+                        done_streak = 0
+                        idle_work_streak = 0
+                    elif (
+                        parsed["user_count"] > baseline_users
+                        and parsed["last_role"] == "assistant"
+                        and parsed["last_stop_reason"] in TERMINAL_STOP_REASONS
+                    ):
+                        done_streak += 1
+                        idle_work_streak = 0
+                        if done_streak >= args.settle:
+                            status = (
+                                "assistant_error"
+                                if parsed["last_stop_reason"] == "error"
+                                else "done"
+                            )
+                            break
+                    elif parsed["last_stop_reason"] in ("aborted", "toolUse"):
+                        done_streak = 0
+                        idle_work_streak = 0
+                    elif seen_work:
+                        done_streak = 0
+                        idle_work_streak += 1
+                        if idle_work_streak >= max(args.settle + 1, 3):
+                            status = "idle_after_work"
+                            break
+                    else:
+                        done_streak = 0
+
+        elapsed = time.monotonic() - started
+        if elapsed >= args.timeout:
+            status = "timeout"
+            break
+
+        sleep_for = min(args.interval, max(0.0, args.timeout - elapsed))
+        if sleep_for > 0:
+            time.sleep(sleep_for)
+
+    elapsed_sec = round(time.monotonic() - started, 2)
+    result = {
+        "ok": status not in ("timeout", "inspect_failed"),
+        "status": status,
+        "block": block_str,
+        "elapsed_sec": elapsed_sec,
+        "omp_session_file": last_sfile or None,
+        "exited": last_pane.get("exited") if last_pane else None,
+        "working": bool(last_pane.get("working", False)) if last_pane else False,
+        "quiet_ms": last_pane.get("quiet_ms") if last_pane else None,
+        "user_count": last_parsed["user_count"],
+        "baseline_users": baseline_users,
+        "last_stop_reason": last_parsed["last_stop_reason"],
+        "pending_jobs": last_parsed["pending_jobs"],
+        "blocked_ask": last_parsed["blocked_ask"],
+        "last_assistant_text": last_parsed["last_assistant_text"],
+    }
+    if last_parsed.get("error_message"):
+        result["error_message"] = last_parsed["error_message"]
+    if status == "inspect_failed" and last_err:
+        result["error"] = last_err
+
+    need_diagnostics = status in (
+        "timeout",
+        "blocked_ask",
+        "assistant_error",
+        "exited",
+        "gone",
+        "idle_after_work",
+    ) or not last_parsed["last_assistant_text"]
+
+    if need_diagnostics:
+        if status in ("gone", "inspect_failed"):
+            result["surface_tail"] = ""
+            result["foreground_process"] = None
+        else:
+            result["surface_tail"] = get_surface_tail(
+                block_str, args.surface_lines, window=window
+            )
+            result["foreground_process"] = get_foreground_process(
+                block_str, window=window
+            )
+
+    emit_json(result)
+    if status == "timeout":
+        sys.exit(124)
+    if status == "inspect_failed":
+        sys.exit(2)
+
+
+def cmd_read(args):
+    block_str = str(args.block)
+    state = load_state(args.state_dir, block_str)
+    window = resolve_window(args.window, state)
+
+    pane, inspect_ok, err, _ = inspect_pane(block_str, window=window)
+    if not inspect_ok:
+        fail_json(f"tern inspect failed: {err}", code=2)
+
+    if pane is None:
+        payload = {
+            "ok": True,
+            "block": block_str,
+            "present": False,
+            "pane": None,
+            "omp_session_file": None,
+            "session_file_exists": False,
+            "user_count": 0,
+            "last_stop_reason": None,
+            "last_assistant_text": "",
+            "recent_tools": [],
+            "pending_jobs": [],
+            "blocked_ask": False,
+        }
+        if not args.no_surface:
+            payload["surface_tail"] = ""
+        emit_json(payload)
+        return
+
+    omp_session_file = pane.get("omp_session_file") or None
+    parsed = parse_session_jsonl(omp_session_file, max_chars=args.max_chars)
+    payload = {
+        "ok": True,
+        "block": block_str,
+        "present": True,
+        "pane": {
+            "pane": pane.get("pane", pane.get("block")),
+            "title": pane.get("title"),
+            "cwd": pane.get("cwd"),
+            "working": bool(pane.get("working", False)),
+            "quiet_ms": pane.get("quiet_ms"),
+            "exited": pane.get("exited"),
+            "keep_open": pane.get("keep_open"),
+            "omp_session_file": omp_session_file,
+        },
+        "omp_session_file": omp_session_file,
+        "session_file_exists": parsed["exists"],
+        "user_count": parsed["user_count"],
+        "last_stop_reason": parsed["last_stop_reason"],
+        "last_assistant_text": parsed["last_assistant_text"],
+        "recent_tools": parsed["recent_tools"][-5:],
+        "pending_jobs": parsed["pending_jobs"],
+        "blocked_ask": parsed["blocked_ask"],
+    }
+    if not args.no_surface:
+        payload["surface_tail"] = get_surface_tail(
+            block_str, args.surface_lines, window=window
+        )
+    emit_json(payload)
+
+
+def cmd_stop(args):
+    block_str = str(args.block)
+    state = load_state(args.state_dir, block_str)
+    window = resolve_window(args.window, state)
+
+    pane, inspect_ok, err, inspect_data = inspect_pane(block_str, window=window)
+    if not inspect_ok and not args.force:
+        fail_json(f"tern inspect failed: {err}", code=2)
+
+    if pane is not None and not args.force and pane.get("exited") is None:
+        working = bool(pane.get("working", False))
+        parsed = parse_session_jsonl(pane.get("omp_session_file") or "")
+        pending_jobs = parsed["pending_jobs"]
+        if working or len(pending_jobs) > 0:
+            fail_json(
+                "refusing to stop active omp pane without --force",
+                code=1,
+                extra={
+                    "block": block_str,
+                    "working": working,
+                    "pending_jobs": pending_jobs,
+                },
+            )
+
+    if args.kill_session:
+        target = state.get("session_id") or state.get("session_name")
+        if not target and inspect_data is not None:
+            target = find_session_in_inspect(inspect_data, block_str)
+        if not target:
+            fail_json("cannot resolve session id or name for --kill-session")
+        proc = run_tern(with_window(["kill", "session", str(target)], window))
+        if proc.returncode != 0:
+            err_msg = (proc.stderr or proc.stdout or "tern kill session failed").strip()
+            fail_json(f"failed to kill session {target}: {err_msg}")
+        action = "kill_session"
+        extra = {"session": str(target)}
+    elif pane is None and inspect_ok:
+        action = "already_gone"
+        extra = {}
+    else:
+        proc = run_tern(with_window(["close", block_str], window))
+        if proc.returncode != 0:
+            err_msg = (proc.stderr or proc.stdout or "tern close failed").strip()
+            fail_json(f"failed to close block {block_str}: {err_msg}")
+        action = "close"
+        extra = {}
+
+    spath = state_path(args.state_dir, block_str)
+    if os.path.isfile(spath):
+        try:
+            os.remove(spath)
+        except OSError:
+            pass
+
+    result = {"ok": True, "action": action, "block": block_str}
+    result.update(extra)
+    emit_json(result)
+
+
+def build_parser():
+    parser = JsonArgumentParser(
+        prog="tern-omp",
+        description="Manage OMP sessions inside Tern with dual-source JSONL status tracking.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_start = sub.add_parser("start", help="Start a new Tern session running omp")
+    p_start.add_argument("--name", required=True, help="Tern session name")
+    p_start.add_argument("--cwd", required=True, help="Working directory for omp")
+    p_start.add_argument("--prompt-file", default=None, help="Prompt file passed via @file")
+    p_start.add_argument("--idle", action="store_true", help="Start omp without initial prompt")
+    p_start.add_argument("--state-dir", default=DEFAULT_STATE_DIR, help="State directory")
+    p_start.add_argument("--window", default=None, help="Target Tern window key")
+    p_start.add_argument("omp_args", nargs=argparse.REMAINDER, help="Extra omp args after --")
+    p_start.set_defaults(func=cmd_start)
+
+    p_send = sub.add_parser("send", help="Send a prompt file to an existing omp block")
+    p_send.add_argument("block", help="Target Tern block id")
+    p_send.add_argument("file", nargs="?", default=None, help="Prompt file path")
+    p_send.add_argument("--prompt-file", dest="prompt_file", default=None, help="Prompt file path")
+    p_send.add_argument("--raw-paste", action="store_true", help="Always paste full file content")
+    p_send.add_argument("--state-dir", default=DEFAULT_STATE_DIR, help="State directory")
+    p_send.add_argument("--window", default=None, help="Target Tern window key")
+    p_send.set_defaults(func=cmd_send)
+
+    p_status = sub.add_parser("status", help="Inspect non-blocking omp block status")
+    p_status.add_argument("block", help="Target Tern block id")
+    p_status.add_argument("--state-dir", default=DEFAULT_STATE_DIR, help="State directory")
+    p_status.add_argument("--window", default=None, help="Target Tern window key")
+    p_status.set_defaults(func=cmd_status)
+
+    p_wait = sub.add_parser("wait", help="Wait for omp block completion using dual-source checks")
+    p_wait.add_argument("block", help="Target Tern block id")
+    p_wait.add_argument("--timeout", type=float, default=1200.0, help="Max wait seconds")
+    p_wait.add_argument("--interval", type=float, default=5.0, help="Poll interval seconds")
+    p_wait.add_argument("--settle", type=int, default=2, help="Consecutive idle checks required")
+    p_wait.add_argument("--max-chars", type=int, default=12000, help="Tail chars of assistant text")
+    p_wait.add_argument("--surface-lines", type=int, default=80, help="Tail lines on diagnostics")
+    p_wait.add_argument("--baseline-users", type=int, default=None, help="Override baseline user count")
+    p_wait.add_argument("--state-dir", default=DEFAULT_STATE_DIR, help="State directory")
+    p_wait.add_argument("--window", default=None, help="Target Tern window key")
+    p_wait.set_defaults(func=cmd_wait)
+
+    p_read = sub.add_parser("read", help="Read structured assistant output and surface tail")
+    p_read.add_argument("block", help="Target Tern block id")
+    p_read.add_argument("--max-chars", type=int, default=16000, help="Tail chars of assistant text")
+    p_read.add_argument("--surface-lines", type=int, default=80, help="Tail lines of surface")
+    p_read.add_argument("--no-surface", action="store_true", help="Omit tern capture surface tail")
+    p_read.add_argument("--state-dir", default=DEFAULT_STATE_DIR, help="State directory")
+    p_read.add_argument("--window", default=None, help="Target Tern window key")
+    p_read.set_defaults(func=cmd_read)
+
+    p_stop = sub.add_parser("stop", help="Close block or kill session with active-work guard")
+    p_stop.add_argument("block", help="Target Tern block id")
+    p_stop.add_argument("--force", action="store_true", help="Force stop even while active")
+    p_stop.add_argument("--kill-session", action="store_true", help="Kill entire session")
+    p_stop.add_argument("--state-dir", default=DEFAULT_STATE_DIR, help="State directory")
+    p_stop.add_argument("--window", default=None, help="Target Tern window key")
+    p_stop.set_defaults(func=cmd_stop)
+
+    return parser
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
