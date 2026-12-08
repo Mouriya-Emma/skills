@@ -21,7 +21,8 @@ Raft agent 在 tern 里给 omp 派活后，不要用 sleep 或反复 `tern captu
 脚本内部调用同目录的 `tern-watch-pane.sh`，同时校验 `tern inspect --json`（`working`、`quiet_ms`、`exited`、`omp_session_file`）与实时 `omp_session_file` JSONL（排除 TTSR `stopReason="aborted"`、等待 `details.async.state="running"` 后台作业全部收到 `job_result`、并检测未决 `ask` 卡片）。唤醒时的状态：
 
 - `done`：`working` 归零连续稳定、末尾有效消息为 `assistant` 且 `stopReason` 为 `stop` 或 `length`、且无未完结后台异步作业。
-- `assistant_error`：本轮以 `stopReason="error"` 结束，需检查 `omp_session_file` 中的错误信息或屏幕现场。
+- `assistant_error`：本轮以 `stopReason="error"` 或 `toolResult` 中 `details.source="assistant_stop_error"` 结束，需检查输出中的 `error_message`、`omp_session_file` 或屏幕现场。
+- `provider_refusal`：检测到 `customType="provider_refusal"`，已早退并输出 `error_message`，需检查 `omp_session_file` 并调整提示词或人工介入。
 - `blocked_ask`：检测到未决 `ask` 工具调用并持续停滞（`quiet_ms >= 5000` 或 `working` 为 `false`），需发指令解除阻塞或纠偏。
 - `idle_after_work`：始终未生成 `omp_session_file`（如 `--no-session` 或非 `omp` 进程），但见过 `working` 为 `true` 后连续空闲。
 - `exited` / `gone`：窗格进程退出或连续查无该窗格。

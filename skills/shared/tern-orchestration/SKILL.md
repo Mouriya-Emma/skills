@@ -118,11 +118,12 @@ tern-watch-pane.sh <block> \
   - 排除 TTSR 纠偏产生的 `stopReason == "aborted"` 与工具间隙 `stopReason == "toolUse"`；
   - 追踪 `toolResult` 中 `details.async.state == "running"` 启动的后台异步作业，直到对应 `toolCallId` 收到 `type == "custom"` / `customType == "job_result"` 才清零（`pending_jobs` 非空时不判停）；
   - 检测到未决 `ask` 工具调用且 `quiet_ms >= 5000`（或 `working == false`）时立即早退返回 `blocked_ask`；
+  - 检测到 `type == "custom"` / `customType == "provider_refusal"`，或 `toolResult` 中 `details.source == "assistant_stop_error"`，在 `working == false`、`pending_jobs` 为空且满足进度条件并连续稳定 `--settle` 次时立即早退返回 `provider_refusal` 或 `assistant_error` 并输出 `error_message` 与 `last_event_at`；
   - `working == false`、末尾有效消息为 `assistant`、`stopReason` 为 `stop`/`length`/`error`、`pending_jobs` 为空且越过 `baseline_users`（或见过 `working == true` / 越过 `--since`）并连续稳定 `--settle` 次后退出。
 - stdout 始终输出单行 JSON：
-  `{"status":..., "block":..., "exited":..., "working":..., "quiet_ms":..., "omp_session_file":..., "user_count":..., "last_stop_reason":..., "pending_jobs":..., "blocked_ask":..., "elapsed_sec":...}`
+  `{"status":..., "block":..., "exited":..., "working":..., "quiet_ms":..., "omp_session_file":..., "user_count":..., "last_stop_reason":..., "error_message":..., "last_event_at":..., "pending_jobs":..., "blocked_ask":..., "elapsed_sec":...}`
 - `status` 取值与退出码：
-  - `done` / `assistant_error` / `blocked_ask` / `exited` / `gone` / `idle_after_work`：退出码 `0`
+  - `done` / `assistant_error` / `provider_refusal` / `blocked_ask` / `exited` / `gone` / `idle_after_work`：退出码 `0`（`provider_refusal` 与 `assistant_error` 一并早退并在 `error_message` 输出错误详情）
   - `timeout`：退出码 `124`
   - `inspect_failed`（`tern inspect` 连续 12 次失败或输出异常）：退出码 `2`
 
@@ -138,6 +139,7 @@ tern-watch-pane.sh <block> \
 ### 1. `tern inspect --json` 与 `tern process <BLOCK> --json`
 
 - `tern inspect --json` **不接受位置参数**（传 block ID 会报参数错误），返回顶层 `sessions`、`detached`、`panes[]` 与 `clients[]`。每个 `panes[]` 条目包含：
+  - `pane`：窗格 ID（字段名是 **`pane`**，不是 `block`）。
   - `working`（bool）：窗格内 agent 是否正在执行当前轮次。
   - `quiet_ms`（ms）：距离上次 PTY 输出的静默毫秒数（仅作参考与 `ask` 卡顿辅助，不可单独判停）。
   - `omp_session_file`（string | null）：`omp` 的 `.jsonl` 会话文件路径。注意两个真实行为：**冷启动首轮落盘前该路径可能已非空但磁盘文件尚未创建**；`omp` 在会话内创建 git worktree 时会经 OSC 1337 动态迁移该路径。每次检查必须从 `tern inspect --json` 实时重读并先检查文件是否存在。
@@ -169,7 +171,7 @@ tern close "$BLOCK"
 tern kill session "$SESSION_ID"
 ```
 
-1. **禁止 `tern kill <BLOCK>`**：`tern kill` 只接受 `tern kill session <SESSION>`；关闭单个 pane/block 必须用 `tern close <BLOCK>`。
+1. **禁止 `tern kill <BLOCK>` 与 `tern session kill <NAME>`**：关闭整个会话必须是 `tern kill session <SESSION_ID>`，关闭单个 pane/block 必须用 `tern close <BLOCK>`；**`tern session kill <NAME>` 是静默无效命令**（`tern` 无 `session` 子命令，会把未知首参当作目录参数执行并 exit 0 静默成功，导致僵尸会话泄漏）。
 2. **禁止对交互式 agent 使用 `tern wait --until idle=MS`**：必须改用 `scripts/tern-watch-pane.sh` 或 `scripts/raft-wake-on-idle.sh`。
 3. **禁止用 `"$(cat /tmp/spec.md)"` 拼接 shell 命令**：优先 `@/abs/path/spec.md` 或短文件路径指令；向运行中 TUI 投递用数组 `execve` 调 `tern send paste` + `0.4s` + `keys Return`。
 4. **禁止漏掉 `--keep-open` 或 `--surfaces`**：退出型命令需事后读屏时必加 `--keep-open`；抓取 `omp` surface 必加 `--surfaces`。
