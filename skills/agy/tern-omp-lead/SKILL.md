@@ -123,7 +123,7 @@ BLOCK=$(printf '%s' "$START_JSON" | python3 -c 'import json,sys; print(json.load
    - **`provider_refusal` / `assistant_stop_error`**：严禁在已触发安全拒绝的旧会话上重复敏感词做 `send` steer，也不要覆盖原 `-a.md` prompt 文件；应改写去敏规格新建 `-b.md`，关闭旧会话后重启干净会话。
 
 10. **波次清理、配额收口核验与常驻巡检防膨胀**
-    单任务验收完毕立即执行 `tern-omp stop <BLOCK> --kill-session` 并核验返回 `{"ok": true}`（**禁用静默无效的 `tern session kill`**，兜底用 `tern kill session <session_id>`）。L2 Worker 汇报 `@coordinator [done]` 时须附 `tern-omp stop` JSON 回执；Coordinator 计入完成前核对无泄漏僵尸窗格，保持活跃 OMP `<= 4` 路，整波次收口后 `swarm{action: "kill"}` 回收 Worker。常驻 `cron` 巡检会话每轮开头先 `swarm{action: "status"}` 清理异常残留 worker，结合 `tern inspect --json` 区分活跃会话与异常，多轮累积后 `/compact` 防膨胀。
+    单任务验收完毕立即执行 `tern-omp stop <BLOCK> --kill-session` 并核验返回 `{"ok": true}`（**禁用静默无效的 `tern session kill`**，兜底用 `tern kill session <session_id>`）。L2 Worker 汇报 `@coordinator [done]` 时须附 `tern-omp stop` JSON 回执；Coordinator 计入完成前核对无泄漏僵尸窗格，保持活跃 OMP `<= 4` 路，整波次收口后 `swarm{action: "kill"}` 回收 Worker。常驻 `cron` 巡检会话每轮开头先 `swarm{action: "status"}` 清理异常残留 worker，结合 `tern inspect --json` 区分活跃会话与异常；因 AGY 无法自行调用用户侧 `/compact`，必须将重度读取与分析全部下放给即用即销的 Swarm Worker、仅向主会话回传精简结论，并在多轮累积后主动提示用户发送 `/compact` 释放上下文窗口。
 
 ---
 
