@@ -50,7 +50,7 @@ description: >-
 
 严禁手搓 `tern wait --until idle=MS` 或临时 bash 轮询脚本，统一使用 `tern-omp`。全部分支均输出干净 JSON（参数错误或执行失败向 stderr 输出 JSON 并返回非零退出码），可用 `tern-omp --help` 与 `tern-omp <subcmd> --help` 随时核对，**禁止猜未定义子命令（不存在 `tail`/`screen`）**。
 
-**`ask` 默认走 HTTP Broker**：`start` 默认为每个会话拉起专属 Broker 并以 `omp --afk-solver <url>` 启动 OMP；OMP 的 `ask` 进入 Broker 排队，`wait` 以 `status: "ask"` 唤醒，作答用 `answer <askId> --file <reply> --then-wait <block>`。`--afk-solver` 需要装有 oh-my-omp/omp-ask-ng#71 客户端的 `omp`（本机 omp/19.4.9 报 `Error: unknown flag: --afk-solver`，exit 2），否则用 `start --no-broker`：其 `ask` 以 TUI 卡片出现、`wait` 报 `blocked_ask`，按参考文档第 4.2–4.4 节表单键位兜底。Broker 协议、端点与文件见 [参考文档第 4.1 节](references/omp-jsonl-and-recovery.md)。
+**`ask` 默认走 HTTP Broker**：`start` 默认为每个会话拉起专属 Broker 并以 `omp --afk-solver <url>` 启动 OMP；OMP 的 `ask` 进入 Broker 排队，`wait` 以 `status: "ask"` 唤醒，作答用 `answer <askId> --file <reply> --then-wait <block>`。`--afk-solver` 需要装有 oh-my-omp/omp-ask-ng#71 客户端的 `omp`（本机 omp/19.4.9 报 `Error: unknown flag: --afk-solver`，exit 2），否则用 `start --no-broker`：无 Broker 会话（state 无 `broker` 记录）的 `ask` 以 TUI 卡片出现、`wait` 报 `blocked_ask`，按参考文档第 4.2–4.4 节表单键位兜底。Broker 协议、端点与文件见 [参考文档第 4.1 节](references/omp-jsonl-and-recovery.md)。
 
 ### 3.1 八个精确子命令
 
@@ -61,9 +61,9 @@ description: >-
 | `start` | `tern-omp start --name <sess> --cwd <dir> [--prompt-file <file>] [--idle] [--state-dir …] [--window <key>] [--no-broker \| --broker-url <url> [--broker-token-file <file>]] [-- omp-args...]` | 未传 `--idle` 时必须给存在的 `--prompt-file`（以 `@<abs_file>` 传给 omp）。默认拉起专属 Broker 后启动 `omp --no-title --afk-solver <url>`，`--broker-url` 接入外部 Broker（`stop` 不停它），`--no-broker` 不挂 Broker。返回 `{ok, session_name, session_id, block, baseline_users, state_file}`，挂 Broker 时另含 `broker_url` 等字段。 |
 | `send` | `tern-omp send <block> [<file> \| --prompt-file <file>] [--raw-paste] [--state-dir …] [--window <key>]` | 二选一必须给已存在的文件（禁传裸字符串）。先刷新 `baseline_users`；`<= 4096` 字节或 `--raw-paste` 时整段 `paste` + `Return`，更大文件改发短指令令 OMP 读绝对路径（`mode: "file_pointer"`）。 |
 | `broker` | `tern-omp broker --listen <host:port> [--token-env <VAR> \| --token-file <PATH>] [--state-file <PATH>] [--keepalive 15]` | 前台常驻 HTTP v1 ask Broker，仅跨机时手工在对端为每个会话起一个；非回环地址无 token 拒启（exit 2），启用 token 后错 Bearer 一律 `401`。 |
-| `answer` | Broker 模式：`tern-omp answer <askId> (--file <reply.md> \| --reply <text>) [--block <block> \| --broker-url <url> [--broker-token-file <file>]] [--then-wait <block>] [--timeout 1200] [--interval 5] [--settle 2] [--max-chars 12000] [--surface-lines 80] [--state-dir …] [--window <key>]`<br>表单模式（仅 `--no-broker` 会话）：`tern-omp answer <block> [--option <1-based\|label>]... [--other <text>] [--text <text>] [--note <text>] [--answers-json <json>\|--answers-file <file>] [--tool-call-id <id>] [--verify-timeout 5] [--no-verify] [--dry-run] [--force] [--state-dir …] [--window <key>]` | 给 `--file`/`--reply` 即 Broker 模式：向 Broker 提交自然语言答复；无 `--then-wait` 返回 `{ok, mode: "broker", ask_id, status: "answered", broker_url}`，有 `--then-wait` 则接着等，输出与退出码同 `wait` 并附 `answered_ask_id`；失败 stderr JSON、exit 1。表单模式按 `HtmlFormModel` 键位应答 `blocked_ask` 并核验 `ask_cleared`（严禁手搓 `tern send keys`）。 |
+| `answer` | Broker 模式：`tern-omp answer <askId> (--file <reply.md> \| --reply <text>) [--block <block> \| --broker-url <url> [--broker-token-file <file>]] [--then-wait <block>] [--timeout 1200] [--interval 5] [--settle 2] [--max-chars 12000] [--surface-lines 80] [--state-dir …] [--window <key>]`<br>表单模式（仅无 Broker 会话）：`tern-omp answer <block> [--option <1-based\|label>]... [--other <text>] [--text <text>] [--note <text>] [--answers-json <json>\|--answers-file <file>] [--tool-call-id <id>] [--verify-timeout 5] [--no-verify] [--dry-run] [--force] [--state-dir …] [--window <key>]` | 给 `--file`/`--reply` 即 Broker 模式：向 Broker 提交自然语言答复；无 `--then-wait` 返回 `{ok, mode: "broker", ask_id, status: "answered", broker_url}`，有 `--then-wait` 则接着等，输出与退出码同 `wait` 并附 `answered_ask_id`；失败 stderr JSON、exit 1。表单模式按 `HtmlFormModel` 键位应答 `blocked_ask` 并核验 `ask_cleared`（严禁手搓 `tern send keys`），挂 Broker 的会话直接拒绝。 |
 | `status` | `tern-omp status <block> [--state-dir …] [--window <key>]` | 非阻塞聚合 `tern inspect`、`tern process`、JSONL 与 Broker，返回 `working`、`pending_jobs`、`recent_tools`、`foreground_process`、`broker_pending_asks` 等与 12 个 `state` 之一。 |
-| `wait` | `tern-omp wait <block> [--timeout 1200] [--interval 5] [--settle 2] [--max-chars 12000] [--surface-lines 80] [--baseline-users <n>] [--state-dir …] [--window <key>]` | 双权威源判停等待器，返回 11 个 `status` 之一。`ask`：Broker 有待答 `ask`，附 `ask_id`、`prompt`、`pending_count` 等，exit 0；`broker_down`：连续 2 次 Broker 查询失败，`ok: false`，exit 2；`blocked_ask` 仅 `--no-broker` 会话。退出码：终态/`ask`/阻塞 `0`，`timeout` `124`，`inspect_failed`/`broker_down` `2`。 |
+| `wait` | `tern-omp wait <block> [--timeout 1200] [--interval 5] [--settle 2] [--max-chars 12000] [--surface-lines 80] [--baseline-users <n>] [--state-dir …] [--window <key>]` | 双权威源判停等待器，返回 11 个 `status` 之一。`ask`：Broker 有待答 `ask`，附 `ask_id`、`prompt`、`pending_count` 等，exit 0；`broker_down`：Broker 失联且 JSONL 有在途 `ask`（连续 2 次），`ok: false`，exit 2；无在途 `ask` 时照常报终态并附 `broker_alive: false`；`blocked_ask` 仅无 Broker 会话。退出码：终态/`ask`/阻塞 `0`，`timeout` `124`，`inspect_failed`/`broker_down` `2`。 |
 | `read` | `tern-omp read <block> [--max-chars 16000] [--surface-lines 80] [--no-surface] [--state-dir …] [--window <key>]` | 读取 `last_assistant_text`、`error_message`、`recent_tools`、`pending_jobs`、Broker 字段与可选 `surface_tail`。 |
 | `stop` | `tern-omp stop <block> [--force] [--kill-session] [--state-dir …] [--window <key>]` | **防误杀护栏**：`working == true` 或 `pending_jobs` 非空且无 `--force` 时拒绝（exit 1）。先 `tern close`（`--kill-session` 按 `session_id` 关整会话）再停专属 Broker、删 token/元数据/日志与 state，回执含 `broker` 字段（外部 Broker 为 `detached`）。**禁用静默无效的 `tern session kill`**，兜底 `tern kill session <session_id>`。 |
 
@@ -91,8 +91,8 @@ BLOCK=$(printf '%s' "$START_JSON" | python3 -c 'import json,sys; print(json.load
 启动后立即结束当前轮等待系统通知（零轮询、零空转 token）。唤醒后按 `status` 分流（处置矩阵见参考文档第 2.1 节）：
 
 - **`ask`**：读 `prompt`、`objective`、`cwd`，在既定边界内作答：`write_file` 写 `/tmp/<run>/replies/<askId>.md`，再用 `run_command` 后台运行 `tern-omp answer <askId> --file /tmp/<run>/replies/<askId>.md --then-wait <BLOCK> --timeout 1200 --interval 5 --settle 2 --state-dir /tmp/<run>/state`，`WaitMsBeforeAsync` 与 `NotificationTimeoutSeconds` 同上，随后结束本轮。它提交后接着等，下次唤醒再按本表分流：收到就醒、答完接着等。涉及未决架构、产品或权限方向时先上报 `@coordinator`。
-- **`broker_down`**：按参考文档第 3.2 节处置（专属 Broker 不自动重启）。
-- **`blocked_ask`**（仅 `--no-broker` 会话）：按参考文档第 4.4 节 `answer <BLOCK> ...` 表单应答后重挂后台 `wait`。
+- **`broker_down`**：OMP 卡在送不到的 `ask` 上，专属 Broker 不自动重启；按参考文档第 3.2 节 `stop` 后 `start … -- --restore` 重开。
+- **`blocked_ask`**（仅无 Broker 会话）：按参考文档第 4.4 节 `answer <BLOCK> ...` 表单应答后重挂后台 `wait`。
 - **其余**：按第 4 节铁律处理；验收通过后执行：
 
 ```bash
@@ -131,7 +131,7 @@ BLOCK=$(printf '%s' "$START_JSON" | python3 -c 'import json,sys; print(json.load
    OMP 返回 `done` 仅代表其自认为完成。Worker 必须亲自在目标 worktree/环境中实跑关键验证（`git status` / `git diff`、单元或集成测试、二进制版本输出、`gh pr view` checks 状态、服务健康检查），全部核实通过后才可向 Coordinator 汇报 `[done]`。
 
 9. **最小破坏三级恢复（Steer → Interrupt → `--restore`）与安全拒绝处置**
-   - **一级回复 / Steer**：`ask` 按 3.2 经 Broker 作答（`--no-broker` 会话的 `blocked_ask` 才用表单模式 `answer <BLOCK>`）；仅在确认 OMP 偏离目标/越出边界时，写简短消息文件经 `tern-omp send <BLOCK> <file>` 注入。
+   - **一级回复 / Steer**：`ask` 按 3.2 经 Broker 作答（无 Broker 会话的 `blocked_ask` 才用表单模式 `answer <BLOCK>`）；仅在确认 OMP 偏离目标/越出边界时，写简短消息文件经 `tern-omp send <BLOCK> <file>` 注入。
    - **二级 Interrupt**：仅用于确认卡死的前台工具进程（先用 `tern process <BLOCK> --json` 核实，**严禁用于打断健康运行的 `subagent_swarm`**），发送 `tern send <BLOCK> keys Escape` 或 `Ctrl-c`，回稳后补发文件继续。
    - **三级 Restore**：`omp` 异常退出或 `broker_down` 无法恢复时，保留原 worktree，用 `tern-omp start --name <new> --cwd <worktree> --prompt-file <resume.md> -- --restore <omp_session_file>` 断点续跑（自带新专属 Broker）。命令与排障见参考文档第 3 节。
    - **`provider_refusal` / `assistant_stop_error`**：严禁在已触发安全拒绝的旧会话上重复敏感词做 `send` steer，也不要覆盖原 `-a.md`；改写去敏规格新建 `-b.md`，关闭旧会话后重启干净会话。
@@ -159,7 +159,7 @@ Coordinator 调用 `swarm{action: "add", name: "<worker-name>", brief: ...}` 时
 - `send <block> <file>`（必须是已存在文件，禁传裸字符串）
 - `broker --listen <host:port> --token-file <PATH>`（仅跨机时在对端为本会话独立常驻一个）
 - `answer <askId> --file /tmp/<run>/replies/<askId>.md --then-wait <block> --timeout <1200|1800>`（跨机加 `--broker-url <url> --broker-token-file <file>`）
-- `answer <block> [--option <1-based|label>]... [--note <text>] [--other <text>] [--text <text>] [--answers-json <json>]`（仅 `--no-broker` 会话的 `blocked_ask`）
+- `answer <block> [--option <1-based|label>]... [--note <text>] [--other <text>] [--text <text>] [--answers-json <json>]`（仅无 Broker 会话的 `blocked_ask`）
 - `status <block>`、`read <block>`
 - `wait <block> --timeout 1200 --interval 5 --settle 2`（重度 IaC/多容器采证 `--timeout 1800`）
 - `stop <block> --kill-session`
@@ -174,9 +174,9 @@ Coordinator 调用 `swarm{action: "add", name: "<worker-name>", brief: ...}` 时
 【执行与看护纪律】
 1. `start` 拿到 `block` 后用 `run_command` 后台运行 `T wait <block> --timeout <1200|1800> …`，`WaitMsBeforeAsync: 500`、`NotificationTimeoutSeconds: <1500|2100>`，启动后结束本轮等待唤醒。
 2. `ask`：读 `prompt`/`objective`/`cwd`，`write_file` 写 `/tmp/<run>/replies/<askId>.md`，后台运行 `T answer <askId> --file … --then-wait <block> --timeout <1200|1800> …`（同第 1 条参数），结束本轮；下次唤醒再按本纪律分流。涉重大未决方向先上报 `@coordinator`。
-3. `broker_down`（exit 2）：读 `broker_error`、`surface_tail`、`foreground_process` 与诊断 `pending_asks`；专属 Broker 不自动恢复，`stop` 后以 `start … -- --restore <omp_session_file>` 续跑，跨机 Broker 先恢复它或修正 token；处理不了上报 `@coordinator`。
+3. `broker_down`（exit 2，Broker 失联且有在途 `ask`）：读 `broker_error`、`surface_tail`、`foreground_process` 与在途 `pending_asks`；专属 Broker 不自动恢复，`stop` 后以 `start … -- --restore <omp_session_file>` 续跑，跨机 Broker 先恢复它或修正 token；处理不了上报 `@coordinator`。
 4. `timeout`：先 `T status`/`T read` 查 `working`、`pending_jobs`、`recent_tools`、`last_event_at`、`foreground_process`；OMP 健康运行 `subagent_swarm`、构建、采证或测试时续跑后台 `wait`，**严禁打断健康子代理或盲目 `stop`**。
-5. `blocked_ask`（仅 `--no-broker` 会话）：读 `pending_asks` 后用表单模式 `T answer <block> …` 作答，确认 `ask_cleared: true` 后续挂 `wait`。
+5. `blocked_ask`（仅无 Broker 会话）：读 `pending_asks` 后用表单模式 `T answer <block> …` 作答，确认 `ask_cleared: true` 后续挂 `wait`。
 6. `assistant_error` / `exited`：按三级恢复（`send` → `Escape`/`Ctrl-c` → `--restore`）；`provider_refusal`（或安全拒绝致 `assistant_error`）**严禁原会话 steer 或覆盖 `-a.md`**，去敏新建 `-b.md`，关旧会话后重启，必要时上报 `@coordinator`。
 
 【独立验收与收口】
@@ -190,4 +190,4 @@ OMP 报 `done` 后不采信其自述，亲自实跑：
 
 ## 6. 深度参考与排障速查
 
-见 [references/omp-jsonl-and-recovery.md](references/omp-jsonl-and-recovery.md)：第 1 节 JSONL 事件模型、判停公式与观测字段（含 Broker 字段）；第 2 节全部 11 个 `wait` 返回 `status` 与 12 个 `status` 综合态处置表；第 3 节三级恢复与故障速查（含 `unknown flag: --afk-solver`、`broker_down`、孤儿 Broker 核对与跨机 `401`）；第 4 节 `ask` 应答协议（4.1 HTTP Broker 主流程与端点，4.2–4.4 `--no-broker` 会话的 `HtmlFormModel` 键位与表单模式）。
+见 [references/omp-jsonl-and-recovery.md](references/omp-jsonl-and-recovery.md)：第 1 节 JSONL 事件模型、判停公式与观测字段（含 Broker 字段）；第 2 节全部 11 个 `wait` 返回 `status` 与 12 个 `status` 综合态处置表；第 3 节三级恢复与故障速查（含 `unknown flag: --afk-solver`、`broker_down`、孤儿 Broker 核对与跨机 `401`）；第 4 节 `ask` 应答协议（4.1 HTTP Broker 主流程与端点，4.2–4.4 无 Broker 会话的 `HtmlFormModel` 键位与表单模式）。
