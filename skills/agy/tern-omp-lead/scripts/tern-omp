@@ -1654,24 +1654,6 @@ def raise_on_signal(signum, frame):
     raise SystemExit(128 + signum)
 
 
-def omp_supports_afk_solver():
-    try:
-        proc = subprocess.run(
-            ["omp", "--help"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return True
-    combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
-    if "--afk-solver" in combined:
-        return True
-    if proc.returncode == 0 and combined.strip():
-        return False
-    return True
-
-
 def cmd_start(args):
     abs_cwd = os.path.abspath(args.cwd)
     if not os.path.isdir(abs_cwd):
@@ -1698,13 +1680,7 @@ def cmd_start(args):
 
     broker = None
     broker_proc = None
-    broker_fallback_reason = None
-    use_owned_broker = False
-    if not args.broker_url and not args.no_broker:
-        if omp_supports_afk_solver():
-            use_owned_broker = True
-        else:
-            broker_fallback_reason = "omp_missing_afk_solver"
+    use_owned_broker = not args.broker_url and not args.no_broker
     if use_owned_broker:
         for signum in (signal.SIGTERM, signal.SIGHUP):
             signal.signal(signum, raise_on_signal)
@@ -1724,7 +1700,6 @@ def cmd_start(args):
             extra_omp_args,
             broker,
             broker_proc,
-            broker_fallback_reason=broker_fallback_reason,
         )
     except BaseException:
         if broker_proc is not None:
@@ -1739,7 +1714,6 @@ def launch_session(
     extra_omp_args,
     broker,
     broker_proc,
-    broker_fallback_reason=None,
 ):
     def abort(message, extra=None):
         payload = dict(extra or {})
@@ -1822,8 +1796,6 @@ def launch_session(
         payload["broker_pid"] = broker.get("pid")
         payload["broker_owned"] = broker["owned"]
         payload["broker_token_file"] = broker.get("token_file")
-    elif broker_fallback_reason is not None:
-        payload["broker_fallback_reason"] = broker_fallback_reason
     emit_json(payload)
 
 

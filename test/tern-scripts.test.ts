@@ -131,7 +131,7 @@ const FAKE_OMP_PY = [
   "#!/usr/bin/env python3",
   "import os, sys",
   "if '--help' in sys.argv[1:]:",
-  "    sys.stdout.write(os.environ.get('MOCK_OMP_HELP', 'USAGE\\n  $ omp [COMMAND]\\nFLAGS\\n      --no-title\\n      --afk-solver=<url>\\n'))",
+  "    sys.stdout.write(os.environ.get('MOCK_OMP_HELP', 'USAGE\\n  $ omp [COMMAND]\\nFLAGS\\n      --no-title\\n      --restore=<value>\\n'))",
   "    sys.exit(0)",
   "sys.exit(0)",
 ].join("\n") + "\n";
@@ -2748,15 +2748,15 @@ describe("tern-omp broker", () => {
     expect(readdirSync(h.stateDir)).toEqual([]);
   }, 20000);
 
-  test("start auto-probes omp --help and falls back to non-broker TUI mode when --afk-solver is missing", () => {
+  test("start launches owned broker even when omp --help omits extension flags, while --no-broker preserves TUI mode", () => {
     const h = createHarness();
     const cwd = join(h.dir, "work");
     mkdirSync(cwd, { recursive: true });
     const promptFile = join(h.dir, "prompt.md");
-    writeFileSync(promptFile, "ship without afk-solver");
+    writeFileSync(promptFile, "ship with plugin-registered afk-solver");
     h.setTernConfig({ new_session_response: { block: "125", session: "sess-125" } });
 
-    const legacyOmpEnv = {
+    const realHelpEnv = {
       ...h.env,
       MOCK_OMP_HELP: "omp v19.4.9\n\nUSAGE\n  $ omp [COMMAND]\n\nFLAGS\n      --no-title\n      --restore=<value>\n",
       TERN_OMP_KEY_DELAY_SEC: "0",
@@ -2764,23 +2764,43 @@ describe("tern-omp broker", () => {
     };
 
     const res = runCmd(
-      [TERN_OMP_SCRIPT, "start", "--name", "legacy-omp", "--cwd", cwd, "--prompt-file", promptFile, "--state-dir", h.stateDir],
-      legacyOmpEnv,
+      [TERN_OMP_SCRIPT, "start", "--name", "plugin-flag-omp", "--cwd", cwd, "--prompt-file", promptFile, "--state-dir", h.stateDir],
+      realHelpEnv,
     );
     expect(res.code).toBe(0);
     const out = parseJson(res.stdout);
     expect(out.ok).toBe(true);
     expect(out.block).toBe("125");
-    expect(out.broker_url).toBeUndefined();
-    expect(out.broker_pid).toBeUndefined();
-    expect(out.broker_fallback_reason).toBe("omp_missing_afk_solver");
-    expect(readdirSync(h.stateDir)).toEqual(["125.json"]);
-    expect(parseJson(readFileSync(join(h.stateDir, "125.json"), "utf8")).broker).toBeUndefined();
+    expect(typeof out.broker_url).toBe("string");
+    expect(typeof out.broker_pid).toBe("number");
+    expect(out.broker_owned).toBe(true);
+    expect(out.broker_fallback_reason).toBeUndefined();
+    const stopBroker = runCmd(
+      [TERN_OMP_SCRIPT, "stop", "125", "--force", "--state-dir", h.stateDir],
+      realHelpEnv,
+    );
+    expect(stopBroker.code).toBe(0);
+
+    h.resetLogs();
+    h.setTernConfig({ new_session_response: { block: "126", session: "sess-126" } });
+    const explicitNoBroker = runCmd(
+      [TERN_OMP_SCRIPT, "start", "--name", "explicit-nb", "--cwd", cwd, "--prompt-file", promptFile, "--no-broker", "--state-dir", h.stateDir],
+      realHelpEnv,
+    );
+    expect(explicitNoBroker.code).toBe(0);
+    const nbOut = parseJson(explicitNoBroker.stdout);
+    expect(nbOut.ok).toBe(true);
+    expect(nbOut.block).toBe("126");
+    expect(nbOut.broker_url).toBeUndefined();
+    expect(nbOut.broker_pid).toBeUndefined();
+    expect(nbOut.broker_fallback_reason).toBeUndefined();
+    expect(readdirSync(h.stateDir)).toEqual(["126.json"]);
+    expect(parseJson(readFileSync(join(h.stateDir, "126.json"), "utf8")).broker).toBeUndefined();
 
     expect(h.ternCalls()[0]).toEqual([
       "new",
       "session",
-      "legacy-omp",
+      "explicit-nb",
       "--cwd",
       resolve(cwd),
       "--keep-open",
@@ -2791,12 +2811,11 @@ describe("tern-omp broker", () => {
       `@${resolve(promptFile)}`,
     ]);
 
-    // Fallback session preserves blocked_ask + TUI form answer loop
     const sfile = join(h.dir, "legacy-ask.jsonl");
     writeFileSync(
       sfile,
       jsonl(
-        userMsg("ship without afk-solver"),
+        userMsg("ship without broker"),
         assistantToolUse([
           {
             id: "ask-legacy-1",
@@ -2816,19 +2835,19 @@ describe("tern-omp broker", () => {
     );
     h.setTernConfig({
       inspect_steps: [
-        { response: { panes: [{ pane: "125", working: false, quiet_ms: 2000, omp_session_file: sfile }] } },
+        { response: { panes: [{ pane: "126", working: false, quiet_ms: 2000, omp_session_file: sfile }] } },
       ],
     });
     const waitAsk = runCmd(
-      [TERN_OMP_SCRIPT, "wait", "125", "--interval", "0.01", "--settle", "2", "--timeout", "5", "--state-dir", h.stateDir],
-      legacyOmpEnv,
+      [TERN_OMP_SCRIPT, "wait", "126", "--interval", "0.01", "--settle", "2", "--timeout", "5", "--state-dir", h.stateDir],
+      realHelpEnv,
     );
     expect(waitAsk.code).toBe(0);
     expect(parseJson(waitAsk.stdout)).toMatchObject({ status: "blocked_ask", blocked_ask: true });
 
     h.setTernConfig({
       inspect_steps: [
-        { response: { panes: [{ pane: "125", working: false, quiet_ms: 2000, omp_session_file: sfile }] } },
+        { response: { panes: [{ pane: "126", working: false, quiet_ms: 2000, omp_session_file: sfile }] } },
         {
           append_files: {
             [sfile]: jsonl({
@@ -2841,26 +2860,15 @@ describe("tern-omp broker", () => {
               },
             }),
           },
-          response: { panes: [{ pane: "125", working: true, quiet_ms: 100, omp_session_file: sfile }] },
+          response: { panes: [{ pane: "126", working: true, quiet_ms: 100, omp_session_file: sfile }] },
         },
       ],
     });
     const ansRes = runCmd(
-      [TERN_OMP_SCRIPT, "answer", "125", "--option", "1", "--state-dir", h.stateDir],
-      legacyOmpEnv,
+      [TERN_OMP_SCRIPT, "answer", "126", "--option", "1", "--state-dir", h.stateDir],
+      realHelpEnv,
     );
     expect(ansRes.code).toBe(0);
     expect(parseJson(ansRes.stdout)).toMatchObject({ ok: true, ask_cleared: true, toolCallId: "ask-legacy-1" });
-
-    // Explicit --no-broker omits broker_fallback_reason even on legacy omp
-    h.setTernConfig({ new_session_response: { block: "126", session: "sess-126" } });
-    const explicitNoBroker = runCmd(
-      [TERN_OMP_SCRIPT, "start", "--name", "explicit-nb", "--cwd", cwd, "--idle", "--no-broker", "--state-dir", h.stateDir],
-      legacyOmpEnv,
-    );
-    expect(explicitNoBroker.code).toBe(0);
-    const nbOut = parseJson(explicitNoBroker.stdout);
-    expect(nbOut.broker_url).toBeUndefined();
-    expect(nbOut.broker_fallback_reason).toBeUndefined();
   });
 });
