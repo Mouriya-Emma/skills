@@ -37,6 +37,8 @@
 | `{"type":"message","message":{"role":"assistant","stopReason":"toolUse","content":[...]}}` | 助手正在调用工具，轮次未结束 | `last_role = "assistant"`，`last_stop_reason = "toolUse"`；清空 `stop_error_kind` 与 `error_message`；记录 `type=="toolCall"` 的 `{name, id}` 到 `recent_tools` 并缓存摘要（`subagent_swarm` 取 `goal`/`i`/`name`，`bash` 取 `i`/`command`）；若 `name == "ask"`，提取结构化问题（`questions[]` 或 `html`）加入未决 `open_asks` |
 | `{"type":"message","message":{"role":"assistant","stopReason":"aborted",...}}` | TTSR 规则触发中断或用户手动中断 | `last_stop_reason = "aborted"`，清空 `stop_error_kind` 与 `error_message`。TTSR 触发后 OMP 会立即注入规则并继续下一轮，**绝不计入完成态**，也不归入 `idle_after_work` |
 | `{"type":"message","message":{"role":"toolResult","toolCallId":...,"details":{"async":{"state":"running",...}}}}` | 工具结果落盘或以异步后台 job 方式运行（如 `subagent_swarm`、`task`、`bash`、`eval`） | `last_role = "toolResult"`，**立即清空 `last_stop_reason = None`**（防上一条 `toolUse` 残留）；若匹配 `open_asks` 则消除 `ask` 阻塞；若 `details.async.state == "running"`，登记入 `pending_jobs`（附 `started_at`、`agent`、`summary`）；若 `details.jobs[]` / `details.proc.jobs[]` 含终态快照（`wait`/`proc` 工具），同步销账对应 `pending_jobs` |
+| `{"type":"message","message":{"role":"toolResult","toolName":"bash"\|"write_stdin"\|"monitor"\|"set_on_exit"\|"kill_session"\|"list_sessions","details":{...}}}` | `omp-actual-terminal` PTY 终端后台运行、挂监视或结束（不携带 `details.async`） | `bash`/`write_stdin` 返回 `status=="running", running==true, job_id` 时缓存 PTY 元数据；仅当挂起 `monitor`（`status=="started"` 或 `bash` `details.monitor` 以 `"started "` 开头）、设 `on_exit=="wake"`/`wake_armed==true` 或 `wait` `toolCall` 正在途等待时纳入 `pending_jobs`（`type: "terminal"`，避免无监视 `on_exit:"none"` 终端永不发退出通知致假阻塞）；`exited`/`running==false`/`kill_session` `killed`/`monitor` `cancelled` 或 `unknown_job`/`list_sessions` 快照与 `wait` 终态均同步销账 |
+| `{"type":"custom_message","customType":"omp-actual-terminal-notice","details":{"notices":[{"job_id":...,"kind":"monitor_end"\|"exit_wake"\|"abnormal_return"\|"reclaimed"\|"unread"}]}}` | `omp-actual-terminal` PTY 终端监视结束或退出唤醒通知 | 命中终态 `kind` 时按 `job_id`/`terminal_url` 销账对应 PTY `pending_jobs`；若本次确实销账了活跃 `pending_jobs` 且为唤醒通知（`monitor_end`/`exit_wake`/`abnormal_return`），置 `last_role = "terminal_notice"`、`last_stop_reason = None`，避免拿挂起前旧 `assistant stop` 误判完成 |
 | `{"type":"message","message":{"role":"toolResult","details":{"source":"assistant_stop_error","upstreamError":...}}}` | 上游模型异常终止被 OMP 包装成 `toolResult` 回写 | 提取 `details.upstreamError`（缺失时回退取 `content` 文本）写入 `error_message`；若尚未标 `provider_refusal`，设 `stop_error_kind = "assistant_error"` |
 | `{"type":"custom","customType":"provider_refusal","data":{"errorMessage":...,"recordedAt":...}}` | 上游供应商安全策略拒绝 | 设 `stop_error_kind = "provider_refusal"`，记录 `data.errorMessage`（缺省为 `"provider_refusal"`）到 `error_message` |
 | `{"type":"custom","customType":"job_result","data":{"toolCallId":...,"result":{"details":{"async":{"jobId":...}}}}}` | 后台异步作业终态帧落盘 | 按 `toolCallId`、`data.jobId` 或 `data.result.details.async.jobId` 从 `pending_jobs` 销账 |
@@ -81,7 +83,7 @@
 | `done` | `0` | 仅在 `last_assistant_text` 为空时附带（`pending_jobs` 非空时附带 `recent_tools`） | 四重判停通过，OMP 正常结束本轮 | 读取 `last_assistant_text`，**亲自在目标 worktree/环境实跑独立验收**；通过后 `tern-omp stop <BLOCK> --kill-session` 并核验 `{"ok": true}` |
 | `provider_refusal` | `0` | `surface_tail` + `foreground_process` + `error_message` + `last_event_at` + `recent_tools`（`last_assistant_text` 置 `""`） | 上游触发安全策略拒绝（`customType == "provider_refusal"`） | **禁止在旧会话上重复敏感词做 `send` steer，也禁止覆盖原 `-a.md` prompt**；先 `tern-omp stop <BLOCK> --kill-session` 关闭旧会话，去敏改写规格新建 `-b.md` 后重启干净会话 |
 | `assistant_error` | `0` | `surface_tail` + `foreground_process` + `error_message` + `last_event_at` + `recent_tools`（`last_assistant_text` 置 `""`） | 模型接口报错或 `toolResult` 中 `details.source == "assistant_stop_error"` 中断 | 检查 `error_message` 与 `surface_tail`：属瞬时网络/配额错误时写续跑文件 `tern-omp send` 重试；若 `error_message` 含安全拒绝特征，按 `provider_refusal` 流程去敏新建 `-b.md` 重开干净会话 |
-| `blocked_ask` | `0` | `pending_asks` + `surface_tail` + `foreground_process` + `recent_tools` | 检测到未决 `ask` toolCall 且 `not working` 或 `quiet_ms >= 5000` | 先读 `pending_asks`（必要时结合 `surface_tail`）确认提问与选项；若 `working == true` 且刚发起 `ask`，可能处于 `omp-ask-more` 可读性评审阶段，先 `tern-omp status` 复核弹窗状态。能在既定范围边界内拍板时，写明确回复文件并按弹窗状态交付给 OMP；涉重大未决方向时上报 `@coordinator` |
+| `blocked_ask` | `0` | `pending_asks` + `surface_tail` + `foreground_process` + `recent_tools` | 检测到未决 `ask` toolCall 且 `not working` 或 `quiet_ms >= 5000` | 先读 `pending_asks`（必要时结合 `surface_tail`）确认提问与选项；若 `working == true` 且刚发起 `ask`，可能处于 `omp-ask-more` 可读性评审阶段，`tern-omp answer` 会自动拦截未落稳态。能在既定范围边界内拍板时，直接调用 **`tern-omp answer <BLOCK> ...`**（见第 4 节）提交并校验 `ask_cleared: true` 后继续 `wait`；涉重大未决方向时上报 `@coordinator` |
 | `exited` | `0` | `surface_tail` + `foreground_process` + `recent_tools` | `omp` 进程已退出（含崩溃或意外退回 shell，`exited` 为退出码） | 结合 `exited` 退出码与 `surface_tail` 查因；保留原 worktree，使用三级恢复 `--restore <omp_session_file>` 断点续跑 |
 | `gone` | `0` | `recent_tools`（`surface_tail` 为空） | 连续 2 次 `tern inspect` 未找到该 block（窗格或会话已被关闭） | 核实磁盘 worktree 产物与 `omp_session_file`（可从 state 文件查看）；必要时按三级恢复新开会话 |
 | `idle_after_work` | `0` | `surface_tail` + `foreground_process` + `recent_tools` | 观测到 `working == true` 后长时间回归空闲，但无 JSONL 终态（如 `--no-session`、空退出或 `async-result` 后未继续） | 执行 `tern-omp read <BLOCK>` 与检查磁盘改动；确认是否已停在待输入态或未收到本轮 prompt，按需 `send` 或验收 |
@@ -146,3 +148,50 @@ tern send "$BLOCK" keys Ctrl-c --json
 | **`state_file_found: false`（漏传 `--state-dir`）** | 检查 `wait` / `stop` 输出 JSON 的 `state_file_found` | 若自定义了 `--state-dir` 却在后续 `wait` / `stop` 漏传，会导致 `baseline_users` 退化为 `0` 或无法解析 `session_id`。补齐一致的 `--state-dir` 参数即可。 |
 | **Coordinator `schedule` 报 `conflicting early termination condition "any"`** | `manage_task{action: "list"}` | 同轮被 Stop Hook 唤醒时原 `TimerCondition: "any"` 兜底定时器可能仍在运行。重设新定时器前必须先用 `manage_task{action: "kill", TaskId: ...}` 取消旧定时器。 |
 | **同名 Session 冲突导致清理误杀** | 始终使用 state 文件与 `--kill-session` | `tern new session` 允许重名，`tern-omp start` 已保存精确数值 `block` 与 `session_id`。清理时优先 `tern-omp stop <BLOCK>`（调 `tern close <BLOCK>`）或 `tern-omp stop <BLOCK> --kill-session`（按精确 `session_id` 调用 `tern kill session`），切勿手敲 `tern kill session <易重名标题>`。 |
+
+---
+
+## 4. `ask` 卡片精确键位协议与 `tern-omp answer`
+
+OMP 在 Tern 原生 surface 中通过 `@oh-my-pi/pi-coding-agent` 的 `HtmlFormDialog` / `HtmlFormModel` 渲染 `ask` 表单（`omp-ask-more` 将 `questions[]` 编译为无预选 `<input type="radio">` 组，`<form>` 至少 2 个选项且未自带 `Other` 时自动追加 `Other…` 自由文本行；原生 `ask` 还支持 `<input type="checkbox">` 多选、`<select>` 下拉、`<input>`/`<textarea>` 文本框与多问题表单）。
+
+### 4.1 `HtmlFormModel` 真实键位真相（Tern 原生 surface）
+
+- **焦点初始位置**：打开第 1 个可达字段；单选/多选若有预选（`checked`）落在首个预选项，否则落在第 1 项（索引 0；`omp-ask-more` 永远不预选，恒从第 1 项开始）。在 Tern 原生 surface 中箭头键不触发滚动，严格按行步进。
+- **行内移动**：`Down` / `Up` 在启用的选项行 `[0 .. N-1]` 与末尾 `Other…` 行（索引 `N`）间逐行移动；单选 `<select>` 用 `Right` / `Left` 切项。
+- **选择与提交**：
+  - 单选（radio）：`Return` 选中当前高亮项并前推（单问题表单直接提交，多问题表单跳至下一题，最后一题后落到 `Submit` 行）；`Space` 仅选中不前推。
+  - 多选（checkbox）：`Space` 切换当前高亮项勾选态（不前推）；至少勾选一项后按 `Return` 前推/提交。
+  - `Other…` 自由文本行：移至索引 `N` 后内联输入框立即激活，通过 `tern send <BLOCK> paste "<text>"` 写入（绕过 Vim 模式且无编码/引号转义风险），随后 `Return` 确认并前推/提交。
+  - 选项附注（Note）：在非 `Other` 选项行按 `n`（下拉 `<select>` 按 `Alt-n`）打开附注框 → `paste "<note>"` → `Return` 保存附注并停回原选项行，再按 `Return`（单选）或 `Space`（多选）确认该项。
+  - 文本/多行输入框：焦点进入即激活，`paste "<text>"` 后 `Return` 前推/提交。
+  - 多问题终审提交：回答完所有问题后焦点落在 `Submit` 行，再发 1 次 `Return` 完成整表提交（`Escape` 仅把焦点退回 composer，不直接提交）。
+
+### 4.2 `tern-omp answer` 标准用法
+
+`tern-omp answer` 内置 `blocked_ask` 与可读性评审门禁校验、1-based 序号或标签匹配、按上述协议生成确定性按键/粘贴序列，并在发送后轮询 JSONL 确认 `ask` `toolResult` 落盘（`--verify-timeout` 默认 5s）：
+
+```bash
+TERN_OMP="$HOME/.gemini/config/plugins/agent-skills/skills/tern-omp-lead/scripts/tern-omp"
+
+# 1. 单问题单选：按 1-based 序号或唯一标签子串，可选附注
+"$TERN_OMP" answer "$BLOCK" --option 1 --state-dir /tmp/<run>/state
+"$TERN_OMP" answer "$BLOCK" --option 2 --note "保留 pigsty -1000" --state-dir /tmp/<run>/state
+
+# 2. 单问题填 Other… 自由文本，或文本框填 --text
+"$TERN_OMP" answer "$BLOCK" --other "使用自定义值 -950" --state-dir /tmp/<run>/state
+"$TERN_OMP" answer "$BLOCK" --text "staging-cluster" --state-dir /tmp/<run>/state
+
+# 3. 多选 checkbox（重复 --option，可叠加 --other）
+"$TERN_OMP" answer "$BLOCK" --option 1 --option 3 --state-dir /tmp/<run>/state
+
+# 4. 多问题表单（支持按顺序 JSON 数组或按问题 id 映射的 JSON 对象，复杂内容用 --answers-file）
+"$TERN_OMP" answer "$BLOCK" \
+  --answers-json '{"etcd-oom-adjust":{"option":1,"note":"不降级保护"},"rollout":{"other":"仅限 staging"}}' \
+  --state-dir /tmp/<run>/state
+
+# 5. 先预演检查按键序列（不发任何按键）
+"$TERN_OMP" answer "$BLOCK" --option 2 --dry-run --state-dir /tmp/<run>/state
+```
+
+收到 `{"ok": true, "ask_cleared": true, ...}` 后立即重新启动后台 `tern-omp wait` 继续异步看护；若 `ask_cleared: false`（exit 1），先检查返回的 `surface_tail` 再处置。

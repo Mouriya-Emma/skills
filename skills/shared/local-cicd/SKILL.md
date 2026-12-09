@@ -152,7 +152,12 @@ Owner: the registry + docker_auth app is `vctcn-edge/stacks/registry`; VM 182, K
 
 ### How authentication works
 
-The Docker password is a **Keycloak access token** minted with client_credentials (realm `registry`, client `registry`), never the client secret, and the username is literally `sa-registry`. docker_auth introspects that token on every push and pull scope, so it must still be valid at each of them, not just at login; its lifetime is **1800 seconds** today with no refresh, so use the action's `expires-in` output. The full flow, the runner network path, the Komodo pull side and a failure table are in [references/registry-internals.md](references/registry-internals.md).
+`registry.237575.xyz` (published via dual-stack gray-cloud `A` + `AAAA` in `pve-vctcn/apps/dns`) uses a two-account model in `docker_auth`:
+
+- **`sa-registry`** (`["pull", "push"]`, for CI build/push and Komodo refreshed account): Docker password is a **Keycloak access token** minted with `client_credentials` (realm `registry`, client `registry`), never the client secret. `docker_auth` introspects that token on every push and pull scope; its lifetime is **1800 seconds** with no refresh, so use the action's `expires-in` output.
+- **`swarm-pull`** (`["pull"]` only, for Docker Swarm nodes and cross-period rescheduling pulls): Docker password is the static long-lived read-only token from OpenBao (`kv/mouriya-s-lab/vctcn-edge/runtime` `REGISTRY_SWARM_PULL_TOKEN`, mirrored to `kv/mouriya-devops/homelab-tf/ops` `registry_swarm_pull_token`).
+
+The full flow, runner network path, Komodo/Swarm pull side and failure table are in [references/registry-internals.md](references/registry-internals.md).
 
 ### Onboarding a repo that pushes
 

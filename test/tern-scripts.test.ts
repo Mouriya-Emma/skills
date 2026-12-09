@@ -1355,4 +1355,497 @@ describe("tern-omp", () => {
     expect(stOut.state).toBe("idle_done");
     expect(stOut.pending_jobs).toEqual([]);
   });
+
+  test("omp-actual-terminal PTY bash with monitor and wait stays visible in pending_jobs during wait timeout and settles on completion", () => {
+    const h = createHarness();
+    const sfile = join(h.dir, "pty-monitor-wait.jsonl");
+    const startedTs = "2026-12-09T12:15:56Z";
+    writeFileSync(
+      sfile,
+      jsonl(
+        userMsg("collect evidence"),
+        assistantToolUse([
+          {
+            id: "tc-pty-1",
+            name: "bash",
+            arguments: {
+              i: "Recording readback for results 1 and 6",
+              pty: true,
+              title: "ev readback 1,6",
+              command: "ghc ev run ...",
+            },
+          },
+        ]),
+        {
+          type: "message",
+          timestamp: startedTs,
+          message: {
+            role: "toolResult",
+            toolCallId: "tc-pty-1",
+            toolName: "bash",
+            details: {
+              operation: "bash",
+              status: "running",
+              running: true,
+              job_id: "ghc-ev-10",
+              terminal_url: "term://ghc-ev-10-abc",
+              command: "ghc ev run ...",
+            },
+          },
+        },
+        assistantToolUse([{ id: "tc-mon-1", name: "monitor", arguments: { job_id: "ghc-ev-10" } }]),
+        {
+          type: "message",
+          timestamp: "2026-12-09T12:16:19Z",
+          message: {
+            role: "toolResult",
+            toolCallId: "tc-mon-1",
+            toolName: "monitor",
+            details: {
+              job_id: "ghc-ev-10",
+              status: "started",
+              monitor: { watch: { kind: "end" }, returns: 0, max_returns: 10 },
+            },
+          },
+        },
+        assistantToolUse([{ id: "tc-w-10", name: "wait", arguments: { i: "Waiting on readback 1,6" } }]),
+      ),
+    );
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "91", working: true, quiet_ms: 8000, omp_session_file: sfile }] } },
+      ],
+      process_response: { pid: 9101, name: "omp" },
+      capture_response: { text: "waiting on ghc-ev-10" },
+    });
+
+    const toRes = runCmd(
+      [TERN_OMP_SCRIPT, "wait", "91", "--interval", "0.01", "--settle", "2", "--timeout", "0.05", "--state-dir", h.stateDir],
+      h.env,
+    );
+    expect(toRes.code).toBe(124);
+    const toOut = parseJson(toRes.stdout);
+    expect(toOut.status).toBe("timeout");
+    expect(toOut.pending_jobs).toEqual([
+      {
+        toolCallId: "tc-pty-1",
+        toolName: "bash",
+        jobId: "ghc-ev-10",
+        type: "terminal",
+        started_at: startedTs,
+        summary: "Recording readback for results 1 and 6",
+        monitored: true,
+      },
+    ]);
+
+    // wait toolResult snapshot + monitor_end notice settle ghc-ev-10 cleanly
+    h.setTernConfig({
+      inspect_steps: [
+        {
+          append_files: {
+            [sfile]: jsonl(
+              {
+                type: "message",
+                message: {
+                  role: "toolResult",
+                  toolCallId: "tc-w-10",
+                  toolName: "wait",
+                  details: {
+                    op: "wait",
+                    jobs: [{ id: "ghc-ev-10", type: "bash", status: "completed" }],
+                  },
+                },
+              },
+              {
+                type: "custom_message",
+                customType: "omp-actual-terminal-notice",
+                details: { notices: [{ job_id: "ghc-ev-10", kind: "monitor_end" }] },
+              },
+              assistantMsg("stop", "readback recorded"),
+            ),
+          },
+          response: { panes: [{ pane: "91", working: false, quiet_ms: 200, omp_session_file: sfile }] },
+        },
+        { response: { panes: [{ pane: "91", working: false, quiet_ms: 400, omp_session_file: sfile }] } },
+      ],
+    });
+    const doneRes = runCmd(
+      [TERN_OMP_SCRIPT, "wait", "91", "--interval", "0.01", "--settle", "2", "--timeout", "5", "--state-dir", h.stateDir],
+      h.env,
+    );
+    expect(doneRes.code).toBe(0);
+    const doneOut = parseJson(doneRes.stdout);
+    expect(doneOut.status).toBe("done");
+    expect(doneOut.pending_jobs).toEqual([]);
+    expect(doneOut.last_assistant_text).toBe("readback recorded");
+  });
+
+  test("monitored PTY park-and-wake holds across monitor_end notice until continuation turn, while unmonitored on_exit=none PTY does not block done", () => {
+    const h = createHarness();
+    const sfile = join(h.dir, "pty-park-wake.jsonl");
+    writeFileSync(
+      sfile,
+      jsonl(
+        userMsg("run background timer"),
+        assistantToolUse([{ id: "tc-p-1", name: "bash", arguments: { title: "park timer", command: "sleep 60" } }]),
+        {
+          type: "message",
+          timestamp: "2026-12-09T13:00:00Z",
+          message: {
+            role: "toolResult",
+            toolCallId: "tc-p-1",
+            toolName: "bash",
+            details: { operation: "bash", status: "running", running: true, job_id: "sh-1", terminal_url: "term://sh-1-x" },
+          },
+        },
+        assistantToolUse([{ id: "tc-m-1", name: "monitor", arguments: { job_id: "sh-1" } }]),
+        {
+          type: "message",
+          message: {
+            role: "toolResult",
+            toolCallId: "tc-m-1",
+            toolName: "monitor",
+            details: { job_id: "sh-1", status: "started" },
+          },
+        },
+        assistantMsg("stop", "Parked waiting for sh-1"),
+      ),
+    );
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "92", working: false, quiet_ms: 2000, omp_session_file: sfile }] } },
+        // monitor_end arrives while working is briefly false: must NOT finish with stale "Parked waiting for sh-1"
+        {
+          append_files: {
+            [sfile]: jsonl({
+              type: "custom_message",
+              customType: "omp-actual-terminal-notice",
+              details: { notices: [{ job_id: "sh-1", kind: "monitor_end", terminal_url: "term://sh-1-x" }] },
+            }),
+          },
+          response: { panes: [{ pane: "92", working: false, quiet_ms: 100, omp_session_file: sfile }] },
+        },
+        { response: { panes: [{ pane: "92", working: true, quiet_ms: 0, omp_session_file: sfile }] } },
+        {
+          append_files: { [sfile]: jsonl(assistantMsg("stop", "Timer finished and verified")) },
+          response: { panes: [{ pane: "92", working: false, quiet_ms: 200, omp_session_file: sfile }] },
+        },
+        { response: { panes: [{ pane: "92", working: false, quiet_ms: 400, omp_session_file: sfile }] } },
+      ],
+    });
+    const res = runCmd(
+      [TERN_OMP_SCRIPT, "wait", "92", "--interval", "0.01", "--settle", "2", "--timeout", "5", "--state-dir", h.stateDir],
+      h.env,
+    );
+    expect(res.code).toBe(0);
+    const out = parseJson(res.stdout);
+    expect(out.status).toBe("done");
+    expect(out.last_assistant_text).toBe("Timer finished and verified");
+
+    // Unmonitored on_exit=none PTY terminal: visible while wait toolCall is in-flight, does NOT block done after stop
+    const unmonFile = join(h.dir, "pty-unmonitored.jsonl");
+    writeFileSync(
+      unmonFile,
+      jsonl(
+        userMsg("check dvc help"),
+        assistantToolUse([{ id: "tc-u-1", name: "bash", arguments: { title: "uvx dvc", command: "uvx dvc --help" } }]),
+        {
+          type: "message",
+          message: {
+            role: "toolResult",
+            toolCallId: "tc-u-1",
+            toolName: "bash",
+            details: { operation: "bash", status: "running", running: true, job_id: "uvx-dvc", on_exit: "none" },
+          },
+        },
+        assistantToolUse([{ id: "tc-uw-1", name: "wait" }]),
+      ),
+    );
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "92", working: true, quiet_ms: 100, omp_session_file: unmonFile }] } },
+      ],
+    });
+    const duringWait = parseJson(runCmd([TERN_OMP_SCRIPT, "status", "92", "--state-dir", h.stateDir], h.env).stdout);
+    expect((duringWait.pending_jobs as { jobId: string }[]).map((j) => j.jobId)).toEqual(["uvx-dvc"]);
+
+    writeFileSync(
+      unmonFile,
+      jsonl(
+        userMsg("check dvc help"),
+        assistantToolUse([{ id: "tc-u-1", name: "bash", arguments: { title: "uvx dvc", command: "uvx dvc --help" } }]),
+        {
+          type: "message",
+          message: {
+            role: "toolResult",
+            toolCallId: "tc-u-1",
+            toolName: "bash",
+            details: { operation: "bash", status: "running", running: true, job_id: "uvx-dvc", on_exit: "none" },
+          },
+        },
+        assistantMsg("stop", "Read help output and finished."),
+      ),
+    );
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "92", working: false, quiet_ms: 500, omp_session_file: unmonFile }] } },
+      ],
+    });
+    const afterStop = parseJson(runCmd([TERN_OMP_SCRIPT, "status", "92", "--state-dir", h.stateDir], h.env).stdout);
+    expect(afterStop.state).toBe("idle_done");
+    expect(afterStop.pending_jobs).toEqual([]);
+  });
+
+  test("answer handles omp-ask-more single radio, option+note, Other free-text, and verifies ask_cleared", () => {
+    const h = createHarness();
+    const fastEnv = { ...h.env, TERN_OMP_KEY_DELAY_SEC: "0", TERN_OMP_PASTE_DELAY_SEC: "0" };
+    const sfile = join(h.dir, "answer-ask-more.jsonl");
+    const askArgs = {
+      i: "Asking etcd OOM value decision",
+      questions: [
+        {
+          id: "etcd-oom-adjust",
+          header: "etcd OOM",
+          question: "Which OOMScoreAdjust should be written?",
+          recommended: 2, // omp-ask-more never preselects; cursor still starts at option 0
+          brief: { where: "pigsty sets -1000", what: "prompt asks -900", how: "3 choices" },
+          options: [
+            { label: "Keep pigsty -1000", tradeoff: "no downgrade" },
+            { label: "Write -1000 explicitly", tradeoff: "duplicated" },
+            { label: "Write -900", tradeoff: "weaker protection" },
+          ],
+        },
+      ],
+    };
+
+    // 1. Option 1 (1-based) -> single Return + post-send verification
+    writeFileSync(sfile, jsonl(userMsg("configure etcd"), assistantToolUse([{ id: "ask-oom-1", name: "ask", arguments: askArgs }])));
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "93", working: true, quiet_ms: 6000, omp_session_file: sfile }] } },
+        {
+          append_files: {
+            [sfile]: jsonl({
+              type: "message",
+              message: {
+                role: "toolResult",
+                toolCallId: "ask-oom-1",
+                toolName: "ask",
+                content: [{ type: "text", text: "User answers:\netcd-oom-adjust: Keep pigsty -1000" }],
+              },
+            }),
+          },
+          response: { panes: [{ pane: "93", working: true, quiet_ms: 100, omp_session_file: sfile }] },
+        },
+      ],
+    });
+    const res1 = runCmd([TERN_OMP_SCRIPT, "answer", "93", "--option", "1", "--state-dir", h.stateDir], fastEnv);
+    expect(res1.code).toBe(0);
+    const out1 = parseJson(res1.stdout);
+    expect(out1.ok).toBe(true);
+    expect(out1.toolCallId).toBe("ask-oom-1");
+    expect(out1.verified).toBe(true);
+    expect(out1.ask_cleared).toBe(true);
+    expect(out1.ask_result_summary).toContain("Keep pigsty -1000");
+    expect(out1.steps).toEqual([{ op: "keys", args: ["Return"] }]);
+    expect(h.ternCalls().filter((c) => c[0] === "send")).toEqual([
+      ["send", "93", "keys", "Return", "--json"],
+    ]);
+
+    // 2. Option 2 by label substring + --note
+    h.resetLogs();
+    writeFileSync(sfile, jsonl(userMsg("configure etcd"), assistantToolUse([{ id: "ask-oom-2", name: "ask", arguments: askArgs }])));
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "93", working: false, quiet_ms: 1000, omp_session_file: sfile }] } },
+      ],
+    });
+    const res2 = runCmd(
+      [TERN_OMP_SCRIPT, "answer", "93", "--option", "explicitly", "--note", "match live value", "--no-verify", "--state-dir", h.stateDir],
+      fastEnv,
+    );
+    expect(res2.code).toBe(0);
+    const out2 = parseJson(res2.stdout);
+    expect(out2.ok).toBe(true);
+    expect(out2.verified).toBe(false);
+    expect(out2.steps).toEqual([
+      { op: "keys", args: ["Down"] },
+      { op: "keys", args: ["n"] },
+      { op: "paste", text: "match live value" },
+      { op: "keys", args: ["Return"] },
+      { op: "keys", args: ["Return"] },
+    ]);
+    expect(h.ternCalls().filter((c) => c[0] === "send")).toEqual([
+      ["send", "93", "keys", "Down", "--json"],
+      ["send", "93", "keys", "n", "--json"],
+      ["send", "93", "paste", "match live value", "--json"],
+      ["send", "93", "keys", "Return", "--json"],
+      ["send", "93", "keys", "Return", "--json"],
+    ]);
+
+    // 3. --other free text moves Down 3 times to OTHER_ROW, pastes, and presses Return
+    h.resetLogs();
+    const res3 = runCmd(
+      [TERN_OMP_SCRIPT, "answer", "93", "--other", "Use -950 instead", "--no-verify", "--state-dir", h.stateDir],
+      fastEnv,
+    );
+    expect(res3.code).toBe(0);
+    const out3 = parseJson(res3.stdout);
+    expect(out3.steps).toEqual([
+      { op: "keys", args: ["Down"] },
+      { op: "keys", args: ["Down"] },
+      { op: "keys", args: ["Down"] },
+      { op: "paste", text: "Use -950 instead" },
+      { op: "keys", args: ["Return"] },
+    ]);
+  });
+
+  test("answer handles multi-select checkboxes, HTML forms, multi-question submit, and safety guards", () => {
+    const h = createHarness();
+    const fastEnv = { ...h.env, TERN_OMP_KEY_DELAY_SEC: "0", TERN_OMP_PASTE_DELAY_SEC: "0" };
+    const sfile = join(h.dir, "answer-multi.jsonl");
+
+    // 1. Multi-select checkbox (sole question) with --option 2 --option 4
+    writeFileSync(
+      sfile,
+      jsonl(
+        userMsg("pick features"),
+        assistantToolUse([
+          {
+            id: "ask-chk-1",
+            name: "ask",
+            arguments: {
+              questions: [
+                {
+                  id: "features",
+                  question: "Select components",
+                  multi: true,
+                  options: [{ label: "A" }, { label: "B" }, { label: "C" }, { label: "D" }],
+                },
+              ],
+            },
+          },
+        ]),
+      ),
+    );
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "94", working: false, quiet_ms: 1000, omp_session_file: sfile }] } },
+      ],
+    });
+    const chkRes = runCmd(
+      [TERN_OMP_SCRIPT, "answer", "94", "--option", "2", "--option", "4", "--no-verify", "--state-dir", h.stateDir],
+      fastEnv,
+    );
+    expect(chkRes.code).toBe(0);
+    const chkOut = parseJson(chkRes.stdout);
+    expect(chkOut.steps).toEqual([
+      { op: "keys", args: ["Down"] },
+      { op: "keys", args: ["Space"] },
+      { op: "keys", args: ["Down"] },
+      { op: "keys", args: ["Down"] },
+      { op: "keys", args: ["Space"] },
+      { op: "keys", args: ["Return"] },
+    ]);
+
+    // 2. Multi-question HTML form (radio + select + textarea) via --answers-json + --dry-run
+    writeFileSync(
+      sfile,
+      jsonl(
+        userMsg("fill form"),
+        assistantToolUse([
+          {
+            id: "ask-html-multi",
+            name: "ask",
+            arguments: {
+              html: `<form>
+                <fieldset><legend>Env</legend>
+                  <label><input type="radio" name="env" value="dev"> Dev</label>
+                  <label><input type="radio" name="env" value="prod"> Prod</label>
+                </fieldset>
+                <fieldset><legend>Region</legend>
+                  <select name="region">
+                    <option value="us">US</option>
+                    <option value="eu" selected>EU</option>
+                    <option value="jp">JP</option>
+                  </select>
+                </fieldset>
+                <fieldset><legend>Reason</legend>
+                  <textarea name="reason"></textarea>
+                </fieldset>
+              </form>`,
+            },
+          },
+        ]),
+      ),
+    );
+    h.resetLogs();
+    const multiPayload = JSON.stringify({
+      env: { option: "Prod" },
+      region: { option: "JP" },
+      reason: { text: "Tokyo edge rollout" },
+    });
+    const dryRes = runCmd(
+      [TERN_OMP_SCRIPT, "answer", "94", "--answers-json", multiPayload, "--dry-run", "--state-dir", h.stateDir],
+      fastEnv,
+    );
+    expect(dryRes.code).toBe(0);
+    const dryOut = parseJson(dryRes.stdout);
+    expect(dryOut.dry_run).toBe(true);
+    expect(h.ternCalls().filter((c) => c[0] === "send")).toEqual([]);
+    expect(dryOut.steps).toEqual([
+      // field 0 (radio env): Down -> Return (advances to field 1)
+      { op: "keys", args: ["Down"] },
+      { op: "keys", args: ["Return"] },
+      // field 1 (select region, preselected at EU=1 -> JP=2): Right -> Return (advances to field 2)
+      { op: "keys", args: ["Right"] },
+      { op: "keys", args: ["Return"] },
+      // field 2 (textarea reason): paste -> Return (advances to Submit row)
+      { op: "paste", text: "Tokyo edge rollout" },
+      { op: "keys", args: ["Return"] },
+      // Submit row: final Return
+      { op: "keys", args: ["Return"] },
+    ]);
+
+    // 3. Guard: refuses single-question flag on multi-question ask
+    const badMulti = runCmd([TERN_OMP_SCRIPT, "answer", "94", "--option", "1", "--state-dir", h.stateDir], fastEnv);
+    expect(badMulti.code).toBe(1);
+    expect(String(parseJson(badMulti.stderr).error)).toContain("has 3 questions");
+
+    // 4. Guard: refuses while readability judge may still be running (working=true, quiet_ms < 5000)
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "94", working: true, quiet_ms: 1200, omp_session_file: sfile }] } },
+      ],
+    });
+    const earlyRes = runCmd(
+      [TERN_OMP_SCRIPT, "answer", "94", "--answers-json", multiPayload, "--dry-run", "--state-dir", h.stateDir],
+      fastEnv,
+    );
+    expect(earlyRes.code).toBe(1);
+    expect(String(parseJson(earlyRes.stderr).error)).toContain("not yet settled in blocked_ask");
+
+    // 5. Guard: fails cleanly with ask_cleared=false when ask stays open past verify-timeout
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "94", working: false, quiet_ms: 1000, omp_session_file: sfile }] } },
+      ],
+      capture_response: { text: "still showing ask card" },
+    });
+    const stuckRes = runCmd(
+      [TERN_OMP_SCRIPT, "answer", "94", "--answers-json", multiPayload, "--verify-timeout", "0.05", "--state-dir", h.stateDir],
+      fastEnv,
+    );
+    expect(stuckRes.code).toBe(1);
+    const stuckErr = parseJson(stuckRes.stderr);
+    expect(stuckErr.ok).toBe(false);
+    expect(stuckErr.ask_cleared).toBe(false);
+    expect(stuckErr.surface_tail).toBe("still showing ask card");
+
+    // 6. Guard: refuses when pane has no open ask
+    writeFileSync(sfile, jsonl(userMsg("hi"), assistantMsg("stop", "done")));
+    const noAskRes = runCmd([TERN_OMP_SCRIPT, "answer", "94", "--option", "1", "--state-dir", h.stateDir], fastEnv);
+    expect(noAskRes.code).toBe(1);
+    expect(String(parseJson(noAskRes.stderr).error)).toContain("no open ask");
+  });
 });
