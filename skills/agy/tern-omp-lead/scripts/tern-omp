@@ -1,12 +1,26 @@
 #!/usr/bin/env python3
 import argparse
+from collections import namedtuple
+import hmac
 from html.parser import HTMLParser
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
+import math
 import os
 import re
+import secrets
+import signal
+import socket
+import socketserver
 import subprocess
 import sys
+import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
 DEFAULT_STATE_DIR = "/tmp/tern-omp-state"
 PASTE_BYTE_LIMIT = 4096
@@ -17,6 +31,18 @@ WAKING_TERMINAL_NOTICE_KINDS = ("monitor_end", "exit_wake", "abnormal_return")
 OTHER_LABEL_RE = re.compile(r"^\s*other\b", re.IGNORECASE)
 KEY_STEP_DELAY_SEC = float(os.environ.get("TERN_OMP_KEY_DELAY_SEC", "0.05"))
 PASTE_STEP_DELAY_SEC = float(os.environ.get("TERN_OMP_PASTE_DELAY_SEC", "0.12"))
+BROKER_PROTOCOL_VERSION = 1
+BROKER_NAME = "tern-omp"
+BROKER_TOKEN_FILE_ENV = "OMP_AFK_SOLVER_TOKEN_FILE"
+BROKER_KEEPALIVE_SEC = 15.0
+BROKER_READY_TIMEOUT_SEC = 10.0
+BROKER_STOP_TIMEOUT_SEC = 5.0
+BROKER_DOWN_STREAK = 2
+BROKER_PENDING_WAIT_MAX_SEC = 60.0
+BROKER_MAX_BODY_BYTES = 32 * 1024 * 1024
+
+BrokerReply = namedtuple("BrokerReply", "status body error")
+BrokerProbe = namedtuple("BrokerProbe", "alive pending error")
 
 
 class JsonArgumentParser(argparse.ArgumentParser):
@@ -75,8 +101,7 @@ def state_path(state_dir, block):
     return os.path.join(state_dir, f"{block}.json")
 
 
-def load_state(state_dir, block):
-    path = state_path(state_dir, block)
+def load_json_file(path):
     if not os.path.isfile(path):
         return {}
     try:
@@ -87,11 +112,31 @@ def load_state(state_dir, block):
         return {}
 
 
+def load_state(state_dir, block):
+    return load_json_file(state_path(state_dir, block))
+
+
+def write_private_text(path, text):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        os.fchmod(fh.fileno(), 0o600)
+        fh.write(text)
+    os.replace(tmp, path)
+
+
+def remove_file(path):
+    try:
+        os.remove(path)
+    except OSError:
+        return False
+    return True
+
+
 def save_state(state_dir, block, state):
-    os.makedirs(state_dir, exist_ok=True)
     path = state_path(state_dir, block)
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(state, fh, ensure_ascii=False, indent=2)
+    write_private_text(path, json.dumps(state, ensure_ascii=False, indent=2))
     return path
 
 
@@ -849,20 +894,25 @@ def is_ask_blocked(parsed, working, quiet_ms):
     return quiet_ms is not None and quiet_ms >= 5000
 
 
-def compute_state(pane, parsed, baseline_users):
+def compute_state(pane, parsed, baseline_users, probe=None):
     if pane is None:
         return "gone"
     if pane.get("exited") is not None:
         return "exited"
+    if probe is not None:
+        if not probe.alive:
+            return "broker_down"
+        if probe.pending:
+            return "ask"
     working = bool(pane.get("working", False))
     quiet_ms = pane.get("quiet_ms")
-    if is_ask_blocked(parsed, working, quiet_ms):
+    if probe is None and is_ask_blocked(parsed, working, quiet_ms):
         return "blocked_ask"
     if working:
         return "working"
     if len(parsed["pending_jobs"]) > 0:
         return "waiting_async"
-    if parsed["blocked_ask"]:
+    if probe is None and parsed["blocked_ask"]:
         return "blocked_ask"
     if parsed.get("stop_error_kind"):
         return parsed["stop_error_kind"]
@@ -875,6 +925,649 @@ def compute_state(pane, parsed, baseline_users):
     ):
         return "idle_done"
     return "idle"
+
+
+def utc_now_iso():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def optional_str(value):
+    return value if isinstance(value, str) else None
+
+
+def sse_event(name, payload):
+    return f"event: {name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def sse_terminal_event(record):
+    if record["status"] == "answered":
+        return sse_event("answer", {"answer": record["answer"]})
+    if record["status"] == "cancelled":
+        return sse_event("cancelled", {"reason": record.get("reason")})
+    return sse_event("error", {"error": "tern-omp broker is shutting down"})
+
+
+class AskStore:
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._asks = {}
+        self._pending = []
+        self._closed = False
+
+    def close(self):
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+
+    def submit(self, ask):
+        with self._cond:
+            record = self._asks.get(ask["askId"])
+            if record is None:
+                record = dict(ask)
+                record["status"] = "pending"
+                record["receivedAt"] = utc_now_iso()
+                self._asks[ask["askId"]] = record
+                self._pending.append(ask["askId"])
+                self._cond.notify_all()
+            return dict(record)
+
+    def get(self, ask_id):
+        with self._cond:
+            record = self._asks.get(ask_id)
+            return None if record is None else dict(record)
+
+    def wait_pending(self, timeout):
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while not self._pending and not self._closed:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._cond.wait(remaining)
+            return [dict(self._asks[ask_id]) for ask_id in self._pending]
+
+    def wait_settled(self, ask_id, timeout):
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while True:
+                record = self._asks[ask_id]
+                if record["status"] != "pending" or self._closed:
+                    return dict(record), self._closed
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return dict(record), False
+                self._cond.wait(remaining)
+
+    def settle(self, ask_id, status, field, value):
+        with self._cond:
+            record = self._asks.get(ask_id)
+            if record is None:
+                return None, False
+            if record["status"] != "pending":
+                return dict(record), False
+            record["status"] = status
+            record[field] = value
+            record["settledAt"] = utc_now_iso()
+            self._pending.remove(ask_id)
+            self._cond.notify_all()
+            return dict(record), True
+
+
+class BrokerHandler(BaseHTTPRequestHandler):
+    server_version = "tern-omp-broker/1"
+
+    def log_request(self, code="-", size="-"):
+        if isinstance(code, int) and code >= 400:
+            super().log_request(code, size)
+
+    def do_GET(self):
+        self._dispatch("GET")
+
+    def do_POST(self):
+        self._dispatch("POST")
+
+    def do_DELETE(self):
+        self._dispatch("DELETE")
+
+    def _send_json(self, code, payload, headers=()):
+        body = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        for key, value in headers:
+            self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _fail(self, code, message, headers=()):
+        self._send_json(code, {"ok": False, "error": message}, headers)
+
+    def _sse(self, chunk):
+        self.wfile.write(chunk.encode("utf-8"))
+        self.wfile.flush()
+
+    def _authorized(self):
+        token = self.server.broker_token
+        if token is None:
+            return True
+        scheme, _, value = (self.headers.get("Authorization") or "").partition(" ")
+        return scheme.lower() == "bearer" and hmac.compare_digest(
+            value.strip().encode("utf-8"), token.encode("utf-8")
+        )
+
+    def _routes(self, parts):
+        if parts == ["v1", "health"]:
+            return {"GET": self._health}
+        if parts == ["v1", "pending"]:
+            return {"GET": self._pending}
+        if parts == ["v1", "asks"]:
+            return {"POST": self._post_ask}
+        if parts == ["v1", "shutdown"]:
+            return {"POST": self._shutdown}
+        if len(parts) == 3 and parts[:2] == ["v1", "asks"]:
+            return {"GET": self._get_ask, "DELETE": self._delete_ask}
+        if len(parts) == 4 and parts[:2] == ["v1", "asks"] and parts[3] == "answer":
+            return {"POST": self._answer_ask}
+        return None
+
+    def _dispatch(self, method):
+        if not self._authorized():
+            self._fail(401, "missing or invalid bearer token", (("WWW-Authenticate", "Bearer"),))
+            return
+        split = urllib.parse.urlsplit(self.path)
+        parts = [urllib.parse.unquote(part) for part in split.path.split("/") if part]
+        routes = self._routes(parts)
+        if routes is None:
+            self._fail(404, f"no such endpoint: {split.path}")
+            return
+        handler = routes.get(method)
+        if handler is None:
+            self._fail(405, f"{method} is not allowed on {split.path}", (("Allow", ", ".join(sorted(routes))),))
+            return
+        handler(parts, urllib.parse.parse_qs(split.query))
+
+    def _read_json(self):
+        raw_length = self.headers.get("Content-Length")
+        if raw_length is None:
+            return None, (411, "Content-Length is required")
+        try:
+            length = int(raw_length)
+        except ValueError:
+            return None, (400, "invalid Content-Length")
+        if length < 0 or length > BROKER_MAX_BODY_BYTES:
+            return None, (413, "request body is too large")
+        try:
+            data = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return None, (400, "request body is not valid JSON")
+        if not isinstance(data, dict):
+            return None, (400, "request body must be a JSON object")
+        return data, None
+
+    def _health(self, parts, query):
+        self._send_json(
+            200, {"ok": True, "protocolVersion": BROKER_PROTOCOL_VERSION, "broker": BROKER_NAME}
+        )
+
+    def _pending(self, parts, query):
+        raw_wait = (query.get("wait") or ["0"])[0]
+        try:
+            wait = float(raw_wait)
+        except ValueError:
+            wait = float("nan")
+        if not math.isfinite(wait):
+            self._fail(400, "wait must be a number of seconds")
+            return
+        pending = self.server.store.wait_pending(min(max(wait, 0.0), BROKER_PENDING_WAIT_MAX_SEC))
+        self._send_json(200, {"ok": True, "pending": pending})
+
+    def _post_ask(self, parts, query):
+        data, err = self._read_json()
+        if err:
+            self._fail(*err)
+            return
+        version = data.get("protocolVersion")
+        if isinstance(version, bool) or version != BROKER_PROTOCOL_VERSION:
+            self._fail(400, f"unsupported protocolVersion {version!r}; expected {BROKER_PROTOCOL_VERSION}")
+            return
+        ask_id = data.get("askId")
+        prompt = data.get("prompt")
+        if not isinstance(ask_id, str) or not ask_id.strip():
+            self._fail(400, "askId must be a non-empty string")
+            return
+        if not isinstance(prompt, str) or not prompt.strip():
+            self._fail(400, "prompt must be a non-empty string")
+            return
+        store = self.server.store
+        store.submit(
+            {
+                "askId": ask_id,
+                "sessionId": optional_str(data.get("sessionId")),
+                "cwd": optional_str(data.get("cwd")),
+                "objective": optional_str(data.get("objective")),
+                "prompt": prompt,
+            }
+        )
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        try:
+            record, closed = store.wait_settled(ask_id, 0)
+            while record["status"] == "pending" and not closed:
+                self._sse(": keepalive\n\n")
+                record, closed = store.wait_settled(ask_id, self.server.keepalive)
+            self._sse(sse_terminal_event(record))
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
+    def _get_ask(self, parts, query):
+        record = self.server.store.get(parts[2])
+        if record is None:
+            self._fail(404, f"unknown askId: {parts[2]}")
+            return
+        self._send_json(200, dict(record, ok=True))
+
+    def _delete_ask(self, parts, query):
+        record, _ = self.server.store.settle(parts[2], "cancelled", "reason", "cancelled by client")
+        self._send_json(
+            200,
+            {"ok": True, "askId": parts[2], "status": record["status"] if record else "unknown"},
+        )
+
+    def _answer_ask(self, parts, query):
+        data, err = self._read_json()
+        if err:
+            self._fail(*err)
+            return
+        answer = data.get("answer")
+        if not isinstance(answer, str) or not answer.strip():
+            self._fail(400, "answer must be a non-empty string")
+            return
+        record, changed = self.server.store.settle(parts[2], "answered", "answer", answer)
+        if record is None:
+            self._fail(404, f"unknown askId: {parts[2]}")
+            return
+        if not changed:
+            self._send_json(
+                409,
+                {
+                    "ok": False,
+                    "error": f"ask {parts[2]} is already {record['status']}",
+                    "askId": parts[2],
+                    "status": record["status"],
+                },
+            )
+            return
+        self._send_json(200, {"ok": True, "askId": parts[2], "status": "answered"})
+
+    def _shutdown(self, parts, query):
+        self._send_json(200, {"ok": True, "shutting_down": True})
+        self.server.begin_shutdown()
+
+
+class BrokerServer(ThreadingHTTPServer):
+    daemon_threads = True
+    block_on_close = False
+
+    def __init__(self, address, family, token, keepalive):
+        self.address_family = family
+        self.broker_token = token
+        self.keepalive = keepalive
+        self.store = AskStore()
+        super().__init__(address, BrokerHandler)
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = str(self.server_address[0])
+        self.server_port = self.server_address[1]
+
+    def begin_shutdown(self):
+        self.store.close()
+        threading.Thread(target=self.shutdown, daemon=True).start()
+
+
+def parse_listen(value):
+    text = value.strip()
+    if text.startswith("["):
+        host, _, rest = text[1:].partition("]")
+        if not rest.startswith(":"):
+            return None, None, f"invalid --listen {value!r}; expected [ipv6]:port"
+        port_text = rest[1:]
+    else:
+        host, sep, port_text = text.rpartition(":")
+        if not sep or ":" in host:
+            return None, None, f"invalid --listen {value!r}; expected host:port or [ipv6]:port"
+    if not host:
+        return None, None, f"invalid --listen {value!r}; host is empty"
+    if not port_text.isdigit() or int(port_text) > 65535:
+        return None, None, f"invalid --listen {value!r}; port must be 0-65535"
+    return host, int(port_text), None
+
+
+def is_loopback_host(host):
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def format_broker_url(host, port):
+    if ":" in host:
+        return f"http://[{host}]:{port}"
+    return f"http://{host}:{port}"
+
+
+def read_token_file(path):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            token = fh.read().strip()
+    except OSError as exc:
+        return None, f"cannot read token file {path}: {exc}"
+    if not token:
+        return None, f"token file is empty: {path}"
+    return token, None
+
+
+def cmd_broker(args):
+    host, port, err = parse_listen(args.listen)
+    if err:
+        fail_json(err, code=2)
+    token = None
+    if args.token_env is not None:
+        token = (os.environ.get(args.token_env) or "").strip()
+        if not token:
+            fail_json(f"environment variable {args.token_env} is unset or empty", code=2)
+    elif args.token_file is not None:
+        token, err = read_token_file(args.token_file)
+        if err:
+            fail_json(err, code=2)
+    if token is None and not is_loopback_host(host):
+        fail_json(
+            f"refusing to listen on non-loopback address {host} without --token-env or --token-file",
+            code=2,
+        )
+    if not math.isfinite(args.keepalive) or args.keepalive <= 0:
+        fail_json("--keepalive must be a positive number of seconds", code=2)
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    try:
+        server = BrokerServer((host, port), family, token, args.keepalive)
+    except OSError as exc:
+        fail_json(f"failed to listen on {args.listen}: {exc}")
+    bound_port = server.server_address[1]
+    info = {
+        "ok": True,
+        "broker": BROKER_NAME,
+        "protocolVersion": BROKER_PROTOCOL_VERSION,
+        "url": format_broker_url(host, bound_port),
+        "host": host,
+        "port": bound_port,
+        "pid": os.getpid(),
+        "auth": token is not None,
+        "started_at": int(time.time()),
+    }
+    state_file = os.path.abspath(args.state_file) if args.state_file else None
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(signum, lambda *_: server.begin_shutdown())
+    try:
+        if state_file:
+            write_private_text(state_file, json.dumps(info, ensure_ascii=False, indent=2))
+        emit_json(info)
+        server.serve_forever(poll_interval=0.2)
+    finally:
+        server.store.close()
+        server.server_close()
+        if state_file:
+            remove_file(state_file)
+
+
+BROKER_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def decode_json_body(raw):
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def broker_request(url, token, method, path, payload=None, timeout=10.0):
+    headers = {"Accept": "application/json"}
+    data = None
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(url.rstrip("/") + path, data=data, method=method, headers=headers)
+    try:
+        with BROKER_OPENER.open(request, timeout=timeout) as resp:
+            return BrokerReply(resp.status, decode_json_body(resp.read()), None)
+    except urllib.error.HTTPError as exc:
+        body = decode_json_body(exc.read())
+        message = body.get("error") if body and isinstance(body.get("error"), str) else exc.reason
+        return BrokerReply(exc.code, body, f"HTTP {exc.code}: {message}")
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
+        return BrokerReply(None, None, f"broker unreachable at {url}: {getattr(exc, 'reason', exc)}")
+
+
+def broker_health_ok(reply):
+    return (
+        reply.status == 200
+        and reply.body is not None
+        and reply.body.get("ok") is True
+        and reply.body.get("protocolVersion") == BROKER_PROTOCOL_VERSION
+    )
+
+
+def broker_from_state(state):
+    record = state.get("broker")
+    if not isinstance(record, dict) or not isinstance(record.get("url"), str):
+        return None
+    broker = dict(record)
+    broker["token"] = None
+    token_file = record.get("token_file")
+    if isinstance(token_file, str) and token_file:
+        broker["token"], broker["token_error"] = read_token_file(token_file)
+    return broker
+
+
+def probe_broker(broker, wait=0.0):
+    path = "/v1/pending" if wait <= 0 else f"/v1/pending?wait={wait:.3f}"
+    reply = broker_request(broker["url"], broker["token"], "GET", path, timeout=wait + 10.0)
+    pending = reply.body.get("pending") if reply.status == 200 and reply.body else None
+    if isinstance(pending, list):
+        return BrokerProbe(True, pending, None)
+    error = reply.error or f"unexpected /v1/pending response (HTTP {reply.status})"
+    if broker.get("token_error"):
+        error = f"{error}; {broker['token_error']}"
+    return BrokerProbe(False, [], error)
+
+
+def ask_public(record):
+    return {
+        "ask_id": record.get("askId"),
+        "session_id": record.get("sessionId"),
+        "cwd": record.get("cwd"),
+        "objective": record.get("objective"),
+        "prompt": record.get("prompt"),
+        "received_at": record.get("receivedAt"),
+    }
+
+
+def broker_report(broker, probe):
+    report = {
+        "broker_url": broker["url"],
+        "broker_alive": probe.alive,
+        "broker_pending_asks": [ask_public(record) for record in probe.pending],
+    }
+    if not probe.alive:
+        report["broker_error"] = probe.error
+    return report
+
+
+def owned_broker_paths(state_dir, name):
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-.") or "session"
+    base = os.path.join(os.path.abspath(state_dir), f"{stem}-{secrets.token_hex(4)}")
+    return {
+        "owned": True,
+        "token_file": f"{base}.token",
+        "state_file": f"{base}.broker.json",
+        "log_file": f"{base}.broker.log",
+    }
+
+
+def remove_broker_files(broker):
+    for field in ("token_file", "state_file", "log_file"):
+        path = broker.get(field)
+        if isinstance(path, str) and path:
+            remove_file(path)
+
+
+def read_log_tail(path, limit=2000):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read()[-limit:].strip()
+    except OSError:
+        return ""
+
+
+def abort_spawned_broker(proc, broker):
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=BROKER_STOP_TIMEOUT_SEC)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+    remove_broker_files(broker)
+    return {"pid": proc.pid, "exit_code": proc.returncode, "files_removed": True}
+
+
+def spawn_owned_broker(state_dir, name):
+    broker = owned_broker_paths(state_dir, name)
+    token = secrets.token_urlsafe(32)
+    write_private_text(broker["token_file"], token)
+    log_fd = os.open(broker["log_file"], os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                os.path.abspath(__file__),
+                "broker",
+                "--listen",
+                "127.0.0.1:0",
+                "--token-file",
+                broker["token_file"],
+                "--state-file",
+                broker["state_file"],
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=log_fd,
+            stderr=log_fd,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except OSError as exc:
+        remove_broker_files(broker)
+        return None, None, f"failed to spawn broker: {exc}"
+    finally:
+        os.close(log_fd)
+    broker["pid"] = proc.pid
+    deadline = time.monotonic() + BROKER_READY_TIMEOUT_SEC
+    failure = None
+    while True:
+        url = load_json_file(broker["state_file"]).get("url")
+        if isinstance(url, str):
+            broker["url"] = url
+            break
+        if proc.poll() is not None:
+            failure = f"broker exited with code {proc.returncode} before becoming ready"
+            break
+        if time.monotonic() >= deadline:
+            failure = f"broker did not become ready within {BROKER_READY_TIMEOUT_SEC:.0f}s"
+            break
+        time.sleep(0.05)
+    if failure is None:
+        reply = broker_request(broker["url"], token, "GET", "/v1/health", timeout=5.0)
+        if not broker_health_ok(reply):
+            failure = f"broker health check failed: {reply.error or reply.body}"
+    if failure is not None:
+        log_tail = read_log_tail(broker["log_file"])
+        abort_spawned_broker(proc, broker)
+        return None, None, f"{failure}{': ' + log_tail if log_tail else ''}"
+    return broker, proc, None
+
+
+def attach_external_broker(url, token_file):
+    if not re.match(r"^https?://", url):
+        return None, "--broker-url must be an http:// or https:// URL"
+    token = None
+    abs_token_file = None
+    if token_file:
+        abs_token_file = os.path.abspath(token_file)
+        token, err = read_token_file(abs_token_file)
+        if err:
+            return None, err
+    reply = broker_request(url, token, "GET", "/v1/health", timeout=5.0)
+    if not broker_health_ok(reply):
+        return None, f"broker at {url} failed GET /v1/health: {reply.error or reply.body}"
+    return {"url": url.rstrip("/"), "owned": False, "token_file": abs_token_file}, None
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def wait_pid_gone(pid, timeout):
+    deadline = time.monotonic() + timeout
+    while pid_alive(pid):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def pid_is_broker(pid):
+    proc = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True)
+    command = proc.stdout.strip()
+    return proc.returncode == 0 and "tern-omp" in command and " broker " in f"{command} "
+
+
+def stop_owned_broker(broker):
+    pid = broker.get("pid")
+    token = None
+    if isinstance(broker.get("token_file"), str):
+        token, _ = read_token_file(broker["token_file"])
+    reply = broker_request(broker["url"], token, "POST", "/v1/shutdown", payload={}, timeout=3.0)
+    action = "shutdown" if reply.status == 200 else "already_gone"
+    if isinstance(pid, int) and not wait_pid_gone(pid, BROKER_STOP_TIMEOUT_SEC) and pid_is_broker(pid):
+        for signum in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.kill(pid, signum)
+            except ProcessLookupError:
+                break
+            if wait_pid_gone(pid, 2.0):
+                break
+        action = "killed"
+    remove_broker_files(broker)
+    return {
+        "action": action,
+        "url": broker.get("url"),
+        "pid": pid,
+        "alive": pid_alive(pid) if isinstance(pid, int) else False,
+        "files_removed": True,
+    }
 
 
 def cmd_start(args):
@@ -892,14 +1585,43 @@ def cmd_start(args):
     elif args.prompt_file:
         fail_json("cannot combine --idle with --prompt-file")
 
+    if args.no_broker and args.broker_url:
+        fail_json("cannot combine --no-broker with --broker-url")
+    if args.broker_token_file and not args.broker_url:
+        fail_json("--broker-token-file requires --broker-url")
+
     extra_omp_args = list(args.omp_args or [])
     if extra_omp_args and extra_omp_args[0] == "--":
         extra_omp_args = extra_omp_args[1:]
 
+    broker = None
+    broker_proc = None
+    if args.broker_url:
+        broker, err = attach_external_broker(args.broker_url, args.broker_token_file)
+        if err:
+            fail_json(err)
+    elif not args.no_broker:
+        broker, broker_proc, err = spawn_owned_broker(args.state_dir, args.name)
+        if err:
+            fail_json(f"failed to start broker: {err}")
+
+    def abort(message, extra=None):
+        payload = dict(extra or {})
+        if broker_proc is not None:
+            payload["broker_cleanup"] = abort_spawned_broker(broker_proc, broker)
+        fail_json(message, extra=payload or None)
+
+    omp_cmd = ["omp", "--no-title"]
+    if broker is not None:
+        omp_cmd.extend(["--afk-solver", broker["url"]])
+        if broker.get("token_file"):
+            omp_cmd = ["env", f"{BROKER_TOKEN_FILE_ENV}={broker['token_file']}"] + omp_cmd
+
     tern_args = ["new", "session", args.name, "--cwd", abs_cwd]
     if args.window is not None:
         tern_args.extend(["--window", args.window])
-    tern_args.extend(["--keep-open", "--json", "--", "omp", "--no-title"])
+    tern_args.extend(["--keep-open", "--json", "--"])
+    tern_args.extend(omp_cmd)
     tern_args.extend(extra_omp_args)
     if abs_prompt is not None:
         tern_args.append(f"@{abs_prompt}")
@@ -907,21 +1629,21 @@ def cmd_start(args):
     proc = run_tern(tern_args)
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or f"tern new session exited {proc.returncode}").strip()
-        fail_json(f"failed to start session: {err}")
+        abort(f"failed to start session: {err}")
 
     try:
         created = json.loads(proc.stdout)
     except Exception as exc:
-        fail_json(f"invalid JSON from tern new session: {exc}")
+        abort(f"invalid JSON from tern new session: {exc}")
 
     if not isinstance(created, dict):
-        fail_json("unexpected JSON response from tern new session")
+        abort("unexpected JSON response from tern new session")
 
     raw_block = created.get("block")
     if raw_block is None:
         raw_block = created.get("pane")
     if raw_block is None:
-        fail_json("tern new session response missing block id", extra={"raw": created})
+        abort("tern new session response missing block id", extra={"raw": created})
 
     block_str = str(raw_block)
     raw_session = created.get("session")
@@ -938,18 +1660,28 @@ def cmd_start(args):
         "started_at": int(time.time()),
         "baseline_users": 0,
     }
+    if broker is not None:
+        state["broker"] = {
+            key: broker[key]
+            for key in ("url", "owned", "pid", "token_file", "state_file", "log_file")
+            if key in broker
+        }
     sfile_path = save_state(args.state_dir, block_str, state)
 
-    emit_json(
-        {
-            "ok": True,
-            "session_name": args.name,
-            "session_id": session_id,
-            "block": block_str,
-            "baseline_users": 0,
-            "state_file": sfile_path,
-        }
-    )
+    payload = {
+        "ok": True,
+        "session_name": args.name,
+        "session_id": session_id,
+        "block": block_str,
+        "baseline_users": 0,
+        "state_file": sfile_path,
+    }
+    if broker is not None:
+        payload["broker_url"] = broker["url"]
+        payload["broker_pid"] = broker.get("pid")
+        payload["broker_owned"] = broker["owned"]
+        payload["broker_token_file"] = broker.get("token_file")
+    emit_json(payload)
 
 
 def cmd_send(args):
@@ -1684,8 +2416,125 @@ def plan_answer_steps(fields, specs):
     return steps, answered_summary, None
 
 
+BROKER_ANSWER_FLAGS = ("block", "broker_url", "broker_token_file", "then_wait")
+FORM_ANSWER_FLAGS = (
+    ("options", "--option"),
+    ("other", "--other"),
+    ("text", "--text"),
+    ("note", "--note"),
+    ("answers_json", "--answers-json"),
+    ("answers_file", "--answers-file"),
+    ("tool_call_id", "--tool-call-id"),
+    ("no_verify", "--no-verify"),
+    ("dry_run", "--dry-run"),
+    ("force", "--force"),
+)
+
+
 def cmd_answer(args):
-    block_str = str(args.block)
+    if args.file is not None or args.reply is not None:
+        cmd_answer_broker(args)
+        return
+    if any(getattr(args, name) is not None for name in BROKER_ANSWER_FLAGS):
+        fail_json("--block, --broker-url, --broker-token-file and --then-wait require --file or --reply")
+    cmd_answer_form(args)
+
+
+def read_reply_text(args):
+    if args.file is not None and args.reply is not None:
+        return None, "pass either --file or --reply, not both"
+    if args.reply is not None:
+        text = args.reply
+    else:
+        abs_file = os.path.abspath(args.file)
+        try:
+            with open(abs_file, "r", encoding="utf-8") as fh:
+                text = fh.read()
+        except OSError as exc:
+            return None, f"cannot read reply file {args.file}: {exc}"
+    if not text.strip():
+        return None, "reply is empty; write the natural-language answer before submitting"
+    return text, None
+
+
+def find_broker_for_ask(args, ask_id):
+    if args.broker_url:
+        token = None
+        if args.broker_token_file:
+            token, err = read_token_file(os.path.abspath(args.broker_token_file))
+            if err:
+                return None, err
+        return {"url": args.broker_url.rstrip("/"), "token": token}, None
+    if args.block:
+        broker = broker_from_state(load_state(args.state_dir, str(args.block)))
+        if broker is None:
+            return None, f"block {args.block} has no broker recorded in {args.state_dir}"
+        return broker, None
+    if args.then_wait:
+        broker = broker_from_state(load_state(args.state_dir, str(args.then_wait)))
+        if broker is not None:
+            return broker, None
+    seen = set()
+    try:
+        names = sorted(os.listdir(args.state_dir))
+    except OSError as exc:
+        return None, f"cannot scan state dir {args.state_dir}: {exc}"
+    quoted = urllib.parse.quote(ask_id, safe="")
+    for name in names:
+        if not name.endswith(".json") or name.endswith(".broker.json"):
+            continue
+        broker = broker_from_state(load_json_file(os.path.join(args.state_dir, name)))
+        if broker is None or broker["url"] in seen:
+            continue
+        seen.add(broker["url"])
+        if broker_request(broker["url"], broker["token"], "GET", f"/v1/asks/{quoted}").status == 200:
+            return broker, None
+    return None, f"no broker recorded in {args.state_dir} knows askId {ask_id}"
+
+
+def cmd_answer_broker(args):
+    used_form_flags = [flag for name, flag in FORM_ANSWER_FLAGS if getattr(args, name)]
+    if used_form_flags:
+        fail_json(f"cannot combine --file/--reply with TUI form flags: {used_form_flags}")
+    text, err = read_reply_text(args)
+    if err:
+        fail_json(err)
+    ask_id = str(args.target)
+    broker, err = find_broker_for_ask(args, ask_id)
+    if err:
+        fail_json(err, extra={"ask_id": ask_id})
+    reply = broker_request(
+        broker["url"],
+        broker["token"],
+        "POST",
+        f"/v1/asks/{urllib.parse.quote(ask_id, safe='')}/answer",
+        payload={"answer": text},
+    )
+    if reply.status != 200:
+        fail_json(
+            f"broker did not accept the answer for {ask_id}: {reply.error}",
+            extra={"ask_id": ask_id, "broker_url": broker["url"], "http_status": reply.status},
+        )
+    if not args.then_wait:
+        emit_json(
+            {
+                "ok": True,
+                "mode": "broker",
+                "ask_id": ask_id,
+                "status": "answered",
+                "broker_url": broker["url"],
+            }
+        )
+        return
+    result, code = run_wait(str(args.then_wait), args)
+    result["answered_ask_id"] = ask_id
+    emit_json(result)
+    if code:
+        sys.exit(code)
+
+
+def cmd_answer_form(args):
+    block_str = str(args.target)
     state = load_state(args.state_dir, block_str)
     window = resolve_window(args.window, state)
 
@@ -1882,74 +2731,87 @@ def cmd_answer(args):
     emit_json(payload)
 
 
+def jsonl_asks_view(parsed, broker, probe):
+    if broker is None:
+        return parsed["blocked_ask"], parsed["pending_asks"]
+    if probe is not None and probe.alive:
+        return False, []
+    return False, parsed["pending_asks"]
+
+
 def cmd_status(args):
     block_str = str(args.block)
     state = load_state(args.state_dir, block_str)
     window = resolve_window(args.window, state)
     baseline_users = int(state.get("baseline_users", 0))
+    broker = broker_from_state(state)
 
     pane, inspect_ok, err, _ = inspect_pane(block_str, window=window)
     if not inspect_ok:
         fail_json(f"tern inspect failed: {err}", code=2, extra={"status": "inspect_failed"})
 
+    probe = probe_broker(broker) if broker is not None else None
+
     if pane is None:
-        emit_json(
-            {
-                "ok": True,
-                "block": block_str,
-                "present": False,
-                "exited": None,
-                "working": False,
-                "quiet_ms": None,
-                "omp_session_file": None,
-                "session_file_exists": False,
-                "user_count": 0,
-                "baseline_users": baseline_users,
-                "last_stop_reason": None,
-                "error_message": None,
-                "last_event_at": None,
-                "pending_jobs": [],
-                "blocked_ask": False,
-                "pending_asks": [],
-                "recent_tools": [],
-                "foreground_process": None,
-                "state": "gone",
-            }
-        )
+        payload = {
+            "ok": True,
+            "block": block_str,
+            "present": False,
+            "exited": None,
+            "working": False,
+            "quiet_ms": None,
+            "omp_session_file": None,
+            "session_file_exists": False,
+            "user_count": 0,
+            "baseline_users": baseline_users,
+            "last_stop_reason": None,
+            "error_message": None,
+            "last_event_at": None,
+            "pending_jobs": [],
+            "blocked_ask": False,
+            "pending_asks": [],
+            "recent_tools": [],
+            "foreground_process": None,
+            "state": "gone",
+        }
+        if broker is not None:
+            payload.update(broker_report(broker, probe))
+        emit_json(payload)
         return
 
     omp_session_file = pane.get("omp_session_file") or None
     parsed = parse_session_jsonl(omp_session_file)
     fg = get_foreground_process(block_str, window=window)
-    computed = compute_state(pane, parsed, baseline_users)
+    computed = compute_state(pane, parsed, baseline_users, probe)
+    blocked_ask, pending_asks = jsonl_asks_view(parsed, broker, probe)
 
-    emit_json(
-        {
-            "ok": True,
-            "block": block_str,
-            "present": True,
-            "exited": pane.get("exited"),
-            "working": bool(pane.get("working", False)),
-            "quiet_ms": pane.get("quiet_ms"),
-            "omp_session_file": omp_session_file,
-            "session_file_exists": parsed["exists"],
-            "user_count": parsed["user_count"],
-            "baseline_users": baseline_users,
-            "last_stop_reason": parsed["last_stop_reason"],
-            "error_message": parsed["error_message"],
-            "last_event_at": parsed["last_event_at"],
-            "pending_jobs": parsed["pending_jobs"],
-            "blocked_ask": parsed["blocked_ask"],
-            "pending_asks": parsed["pending_asks"],
-            "recent_tools": parsed["recent_tools"][-5:],
-            "foreground_process": fg,
-            "state": computed,
-        }
-    )
+    payload = {
+        "ok": True,
+        "block": block_str,
+        "present": True,
+        "exited": pane.get("exited"),
+        "working": bool(pane.get("working", False)),
+        "quiet_ms": pane.get("quiet_ms"),
+        "omp_session_file": omp_session_file,
+        "session_file_exists": parsed["exists"],
+        "user_count": parsed["user_count"],
+        "baseline_users": baseline_users,
+        "last_stop_reason": parsed["last_stop_reason"],
+        "error_message": parsed["error_message"],
+        "last_event_at": parsed["last_event_at"],
+        "pending_jobs": parsed["pending_jobs"],
+        "blocked_ask": blocked_ask,
+        "pending_asks": pending_asks,
+        "recent_tools": parsed["recent_tools"][-5:],
+        "foreground_process": fg,
+        "state": computed,
+    }
+    if broker is not None:
+        payload.update(broker_report(broker, probe))
+    emit_json(payload)
 
 
-def cmd_wait(args):
-    block_str = str(args.block)
+def run_wait(block_str, args):
     state_file_found = os.path.isfile(state_path(args.state_dir, block_str))
     state = load_state(args.state_dir, block_str)
     window = resolve_window(args.window, state)
@@ -1958,6 +2820,7 @@ def cmd_wait(args):
         if args.baseline_users is not None
         else int(state.get("baseline_users", 0))
     )
+    broker = broker_from_state(state)
 
     started = time.monotonic()
     seen_work = False
@@ -1966,6 +2829,8 @@ def cmd_wait(args):
     idle_work_streak = 0
     inspect_fails = 0
     missing_streak = 0
+    broker_fail_streak = 0
+    probe = None
     last_sfile = state.get("omp_session_file") or ""
     last_pane = None
     last_parsed = empty_parsed()
@@ -2003,7 +2868,19 @@ def cmd_wait(args):
                     status = "exited"
                     break
 
-                if is_ask_blocked(parsed, working, quiet_ms):
+                if broker is not None:
+                    probe = probe_broker(broker)
+                    if probe.alive:
+                        broker_fail_streak = 0
+                        if probe.pending:
+                            status = "ask"
+                            break
+                    else:
+                        broker_fail_streak += 1
+                        if broker_fail_streak >= BROKER_DOWN_STREAK:
+                            status = "broker_down"
+                            break
+                elif is_ask_blocked(parsed, working, quiet_ms):
                     status = "blocked_ask"
                     break
 
@@ -2062,7 +2939,18 @@ def cmd_wait(args):
             break
 
         sleep_for = min(args.interval, max(0.0, args.timeout - elapsed))
-        if sleep_for > 0:
+        if sleep_for <= 0:
+            continue
+        if broker is not None and probe is not None and probe.alive:
+            poll_started = time.monotonic()
+            probe = probe_broker(broker, wait=sleep_for)
+            if probe.alive and probe.pending and last_pane is not None:
+                status = "ask"
+                break
+            remaining = sleep_for - (time.monotonic() - poll_started)
+            if not probe.alive and remaining > 0:
+                time.sleep(remaining)
+        else:
             time.sleep(sleep_for)
 
     elapsed_sec = round(time.monotonic() - started, 2)
@@ -2071,8 +2959,9 @@ def cmd_wait(args):
         if status in ("provider_refusal", "assistant_error")
         else last_parsed["last_assistant_text"]
     )
+    blocked_ask, jsonl_asks = jsonl_asks_view(last_parsed, broker, probe)
     result = {
-        "ok": status not in ("timeout", "inspect_failed"),
+        "ok": status not in ("timeout", "inspect_failed", "broker_down"),
         "status": status,
         "block": block_str,
         "state_file_found": state_file_found,
@@ -2087,25 +2976,47 @@ def cmd_wait(args):
         "error_message": last_parsed["error_message"],
         "last_event_at": last_parsed["last_event_at"],
         "pending_jobs": last_parsed["pending_jobs"],
-        "blocked_ask": last_parsed["blocked_ask"],
+        "blocked_ask": blocked_ask,
         "last_assistant_text": assistant_text,
     }
+    if status == "ask":
+        first = probe.pending[0]
+        result.update(
+            {
+                "ask_id": first.get("askId"),
+                "session_id": first.get("sessionId"),
+                "cwd": first.get("cwd"),
+                "objective": first.get("objective"),
+                "prompt": first.get("prompt"),
+                "pending_count": len(probe.pending),
+            }
+        )
+    if broker is not None:
+        result["broker_url"] = broker["url"]
+        result["broker_alive"] = probe.alive if probe is not None else None
+        if probe is not None and not probe.alive:
+            result["broker_error"] = probe.error
     if status != "done" or len(last_parsed["pending_jobs"]) > 0:
         result["recent_tools"] = last_parsed["recent_tools"][-5:]
-    if status == "blocked_ask" or len(last_parsed["pending_asks"]) > 0:
-        result["pending_asks"] = last_parsed["pending_asks"]
+    if status == "blocked_ask" or len(jsonl_asks) > 0:
+        result["pending_asks"] = jsonl_asks
     if status == "inspect_failed" and last_err:
         result["error"] = last_err
 
-    need_diagnostics = status in (
-        "timeout",
-        "blocked_ask",
-        "assistant_error",
-        "provider_refusal",
-        "exited",
-        "gone",
-        "idle_after_work",
-    ) or not assistant_text
+    need_diagnostics = status != "ask" and (
+        status
+        in (
+            "timeout",
+            "blocked_ask",
+            "assistant_error",
+            "provider_refusal",
+            "exited",
+            "gone",
+            "idle_after_work",
+            "broker_down",
+        )
+        or not assistant_text
+    )
 
     if need_diagnostics:
         if status in ("gone", "inspect_failed"):
@@ -2119,21 +3030,31 @@ def cmd_wait(args):
                 block_str, window=window
             )
 
-    emit_json(result)
     if status == "timeout":
-        sys.exit(124)
-    if status == "inspect_failed":
-        sys.exit(2)
+        return result, 124
+    if status in ("inspect_failed", "broker_down"):
+        return result, 2
+    return result, 0
+
+
+def cmd_wait(args):
+    result, code = run_wait(str(args.block), args)
+    emit_json(result)
+    if code:
+        sys.exit(code)
 
 
 def cmd_read(args):
     block_str = str(args.block)
     state = load_state(args.state_dir, block_str)
     window = resolve_window(args.window, state)
+    broker = broker_from_state(state)
 
     pane, inspect_ok, err, _ = inspect_pane(block_str, window=window)
     if not inspect_ok:
         fail_json(f"tern inspect failed: {err}", code=2)
+
+    probe = probe_broker(broker) if broker is not None else None
 
     if pane is None:
         payload = {
@@ -2153,6 +3074,8 @@ def cmd_read(args):
             "blocked_ask": False,
             "pending_asks": [],
         }
+        if broker is not None:
+            payload.update(broker_report(broker, probe))
         if not args.no_surface:
             payload["surface_tail"] = ""
         emit_json(payload)
@@ -2160,6 +3083,7 @@ def cmd_read(args):
 
     omp_session_file = pane.get("omp_session_file") or None
     parsed = parse_session_jsonl(omp_session_file, max_chars=args.max_chars)
+    blocked_ask, pending_asks = jsonl_asks_view(parsed, broker, probe)
     payload = {
         "ok": True,
         "block": block_str,
@@ -2183,9 +3107,11 @@ def cmd_read(args):
         "last_assistant_text": parsed["last_assistant_text"],
         "recent_tools": parsed["recent_tools"][-5:],
         "pending_jobs": parsed["pending_jobs"],
-        "blocked_ask": parsed["blocked_ask"],
-        "pending_asks": parsed["pending_asks"],
+        "blocked_ask": blocked_ask,
+        "pending_asks": pending_asks,
     }
+    if broker is not None:
+        payload.update(broker_report(broker, probe))
     if not args.no_surface:
         payload["surface_tail"] = get_surface_tail(
             block_str, args.surface_lines, window=window
@@ -2241,12 +3167,14 @@ def cmd_stop(args):
         action = "close"
         extra = {}
 
-    spath = state_path(args.state_dir, block_str)
-    if os.path.isfile(spath):
-        try:
-            os.remove(spath)
-        except OSError:
-            pass
+    broker_record = state.get("broker")
+    if isinstance(broker_record, dict) and isinstance(broker_record.get("url"), str):
+        if broker_record.get("owned"):
+            extra["broker"] = stop_owned_broker(broker_record)
+        else:
+            extra["broker"] = {"action": "detached", "url": broker_record["url"]}
+
+    remove_file(state_path(args.state_dir, block_str))
 
     result = {
         "ok": True,
@@ -2258,20 +3186,46 @@ def cmd_stop(args):
     emit_json(result)
 
 
+def add_wait_arguments(parser):
+    parser.add_argument("--timeout", type=float, default=1200.0, help="Max wait seconds")
+    parser.add_argument("--interval", type=float, default=5.0, help="Poll interval seconds")
+    parser.add_argument("--settle", type=int, default=2, help="Consecutive idle checks required")
+    parser.add_argument("--max-chars", type=int, default=12000, help="Tail chars of assistant text")
+    parser.add_argument("--surface-lines", type=int, default=80, help="Tail lines on diagnostics")
+
+
 def build_parser():
     parser = JsonArgumentParser(
         prog="tern-omp",
-        description="Manage OMP sessions inside Tern with dual-source JSONL status tracking.",
+        description="Manage OMP sessions inside Tern with an HTTP ask broker and dual-source JSONL status tracking.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_start = sub.add_parser("start", help="Start a new Tern session running omp")
+    p_start = sub.add_parser(
+        "start",
+        help="Start a new Tern session running omp, attached to a dedicated HTTP ask broker by default",
+    )
     p_start.add_argument("--name", required=True, help="Tern session name")
     p_start.add_argument("--cwd", required=True, help="Working directory for omp")
     p_start.add_argument("--prompt-file", default=None, help="Prompt file passed via @file")
     p_start.add_argument("--idle", action="store_true", help="Start omp without initial prompt")
     p_start.add_argument("--state-dir", default=DEFAULT_STATE_DIR, help="State directory")
     p_start.add_argument("--window", default=None, help="Target Tern window key")
+    p_start.add_argument(
+        "--no-broker",
+        action="store_true",
+        help="Start omp without an ask broker (asks surface as blocked_ask TUI cards)",
+    )
+    p_start.add_argument(
+        "--broker-url",
+        default=None,
+        help="Attach omp to an existing broker instead of starting a dedicated one",
+    )
+    p_start.add_argument(
+        "--broker-token-file",
+        default=None,
+        help="Bearer token file for --broker-url, passed to omp via OMP_AFK_SOLVER_TOKEN_FILE",
+    )
     p_start.add_argument("omp_args", nargs=argparse.REMAINDER, help="Extra omp args after --")
     p_start.set_defaults(func=cmd_start)
 
@@ -2284,11 +3238,51 @@ def build_parser():
     p_send.add_argument("--window", default=None, help="Target Tern window key")
     p_send.set_defaults(func=cmd_send)
 
+    p_broker = sub.add_parser(
+        "broker",
+        help="Run the HTTP v1 ask broker that omp --afk-solver connects to",
+    )
+    p_broker.add_argument(
+        "--listen",
+        required=True,
+        help="host:port to bind (port 0 picks a free port; use [ipv6]:port for IPv6)",
+    )
+    token_source = p_broker.add_mutually_exclusive_group()
+    token_source.add_argument("--token-env", default=None, help="Environment variable holding the bearer token")
+    token_source.add_argument("--token-file", default=None, help="File holding the bearer token")
+    p_broker.add_argument(
+        "--state-file",
+        default=None,
+        help="Write broker url/pid metadata here (0600); removed when the broker exits",
+    )
+    p_broker.add_argument(
+        "--keepalive",
+        type=float,
+        default=BROKER_KEEPALIVE_SEC,
+        help="Seconds between SSE keepalive comments",
+    )
+    p_broker.set_defaults(func=cmd_broker)
+
     p_answer = sub.add_parser(
         "answer",
-        help="Deterministically answer an active blocked_ask card using exact HtmlFormModel keys",
+        help="Answer an ask: through the broker by askId with --file/--reply, or a blocked_ask TUI card by block id",
     )
-    p_answer.add_argument("block", help="Target Tern block id")
+    p_answer.add_argument(
+        "target",
+        help="askId when answering through the broker (--file/--reply); Tern block id for TUI form answers",
+    )
+    p_answer.add_argument("--file", default=None, help="Natural-language reply file sent to the broker")
+    p_answer.add_argument("--reply", default=None, help="Short natural-language reply sent to the broker")
+    p_answer.add_argument("--block", default=None, help="Block whose recorded broker owns the askId")
+    p_answer.add_argument("--broker-url", default=None, help="Broker URL that owns the askId")
+    p_answer.add_argument("--broker-token-file", default=None, help="Bearer token file for --broker-url")
+    p_answer.add_argument(
+        "--then-wait",
+        default=None,
+        metavar="BLOCK",
+        help="After the broker accepts the answer, keep waiting on this block exactly like tern-omp wait",
+    )
+    add_wait_arguments(p_answer)
     p_answer.add_argument(
         "--option",
         dest="options",
@@ -2333,7 +3327,7 @@ def build_parser():
     )
     p_answer.add_argument("--state-dir", default=DEFAULT_STATE_DIR, help="State directory")
     p_answer.add_argument("--window", default=None, help="Target Tern window key")
-    p_answer.set_defaults(func=cmd_answer)
+    p_answer.set_defaults(func=cmd_answer, baseline_users=None)
 
     p_status = sub.add_parser("status", help="Inspect non-blocking omp block status")
     p_status.add_argument("block", help="Target Tern block id")
@@ -2341,13 +3335,12 @@ def build_parser():
     p_status.add_argument("--window", default=None, help="Target Tern window key")
     p_status.set_defaults(func=cmd_status)
 
-    p_wait = sub.add_parser("wait", help="Wait for omp block completion using dual-source checks")
+    p_wait = sub.add_parser(
+        "wait",
+        help="Wait for a broker ask or omp block completion using dual-source checks",
+    )
     p_wait.add_argument("block", help="Target Tern block id")
-    p_wait.add_argument("--timeout", type=float, default=1200.0, help="Max wait seconds")
-    p_wait.add_argument("--interval", type=float, default=5.0, help="Poll interval seconds")
-    p_wait.add_argument("--settle", type=int, default=2, help="Consecutive idle checks required")
-    p_wait.add_argument("--max-chars", type=int, default=12000, help="Tail chars of assistant text")
-    p_wait.add_argument("--surface-lines", type=int, default=80, help="Tail lines on diagnostics")
+    add_wait_arguments(p_wait)
     p_wait.add_argument("--baseline-users", type=int, default=None, help="Override baseline user count")
     p_wait.add_argument("--state-dir", default=DEFAULT_STATE_DIR, help="State directory")
     p_wait.add_argument("--window", default=None, help="Target Tern window key")
