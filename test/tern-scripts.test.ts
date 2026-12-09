@@ -2323,7 +2323,7 @@ describe("tern-omp broker", () => {
     h.resetLogs();
     const waiting = runAsync(waitCmd("--interval", "5", "--timeout", "30"), h.env);
     await waitFor(() => h.ternCalls().some((call) => call[0] === "inspect"));
-    const prompt1 = "## Which database?\n\nEvidence from `db/schema.sql`:\n\n```sql\ncreate table t (id int);\n```";
+    const prompt1 = "## Which database?\n\nEvidence from `db/schema.sql`:\n\n```sql\ncreate table t (id int);\n```\n\nBroken client text: \ud800 end";
     const sse1 = (await openAsk(url, { askId: "ask-1", sessionId: "omp-sess-9", prompt: prompt1 }, token)).text();
     const woke = await waiting;
     expect(woke.code).toBe(0);

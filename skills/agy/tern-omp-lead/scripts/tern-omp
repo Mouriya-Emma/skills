@@ -50,22 +50,16 @@ BrokerProbe = namedtuple("BrokerProbe", "alive pending error")
 
 class JsonArgumentParser(argparse.ArgumentParser):
     def error(self, message):
-        sys.stderr.write(
-            json.dumps(
-                {
-                    "ok": False,
-                    "error": message,
-                    "usage": self.format_usage().strip(),
-                },
-                ensure_ascii=False,
-            )
-            + "\n"
+        emit_json(
+            {"ok": False, "error": message, "usage": self.format_usage().strip()},
+            stream=sys.stderr,
         )
         sys.exit(2)
 
 
 def emit_json(payload, stream=sys.stdout):
-    stream.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    text = json.dumps(payload, ensure_ascii=False)
+    stream.write(text.encode("utf-8", "backslashreplace").decode("utf-8") + "\n")
     stream.flush()
 
 
@@ -1497,17 +1491,17 @@ def spawn_owned_broker(state_dir, name):
             os.close(log_fd)
         broker["pid"] = proc.pid
         failure = await_broker_ready(proc, broker, token)
+        if failure is None:
+            return broker, proc, None
+        log_tail = read_log_tail(broker["log_file"])
+        abort_spawned_broker(proc, broker)
+        return None, None, f"{failure}{': ' + log_tail if log_tail else ''}"
     except OSError as exc:
         abort_spawned_broker(proc, broker)
         return None, None, f"failed to spawn broker: {exc}"
     except BaseException:
         abort_spawned_broker(proc, broker)
         raise
-    if failure is not None:
-        log_tail = read_log_tail(broker["log_file"])
-        abort_spawned_broker(proc, broker)
-        return None, None, f"{failure}{': ' + log_tail if log_tail else ''}"
-    return broker, proc, None
 
 
 def attach_external_broker(url, token_file):
@@ -1610,18 +1604,18 @@ def cmd_start(args):
 
     broker = None
     broker_proc = None
-    if args.broker_url:
-        broker, err = attach_external_broker(args.broker_url, args.broker_token_file)
-        if err:
-            fail_json(err)
-    elif not args.no_broker:
+    if not args.broker_url and not args.no_broker:
         for signum in (signal.SIGTERM, signal.SIGHUP):
             signal.signal(signum, raise_on_signal)
-        broker, broker_proc, err = spawn_owned_broker(args.state_dir, args.name)
-        if err:
-            fail_json(f"failed to start broker: {err}")
-
     try:
+        if args.broker_url:
+            broker, err = attach_external_broker(args.broker_url, args.broker_token_file)
+            if err:
+                fail_json(err)
+        elif not args.no_broker:
+            broker, broker_proc, err = spawn_owned_broker(args.state_dir, args.name)
+            if err:
+                fail_json(f"failed to start broker: {err}")
         launch_session(args, abs_cwd, abs_prompt, extra_omp_args, broker, broker_proc)
     except BaseException:
         if broker_proc is not None:
