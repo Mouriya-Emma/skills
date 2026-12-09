@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 import argparse
+from html.parser import HTMLParser
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -10,6 +12,11 @@ DEFAULT_STATE_DIR = "/tmp/tern-omp-state"
 PASTE_BYTE_LIMIT = 4096
 TERMINAL_STOP_REASONS = ("stop", "length", "error")
 DONE_ASYNC_STATES = ("completed", "failed", "cancelled", "canceled", "done", "error", "stopped")
+DONE_TERMINAL_NOTICE_KINDS = ("monitor_end", "exit_wake", "abnormal_return", "reclaimed", "unread")
+WAKING_TERMINAL_NOTICE_KINDS = ("monitor_end", "exit_wake", "abnormal_return")
+OTHER_LABEL_RE = re.compile(r"^\s*other\b", re.IGNORECASE)
+KEY_STEP_DELAY_SEC = float(os.environ.get("TERN_OMP_KEY_DELAY_SEC", "0.05"))
+PASTE_STEP_DELAY_SEC = float(os.environ.get("TERN_OMP_PASTE_DELAY_SEC", "0.12"))
 
 
 class JsonArgumentParser(argparse.ArgumentParser):
@@ -192,6 +199,8 @@ def empty_parsed():
         "blocked_ask": False,
         "ask_tool_call_ids": [],
         "pending_asks": [],
+        "open_ask_specs": [],
+        "ask_results": {},
         "last_assistant_text": "",
         "error_message": None,
         "last_event_at": None,
@@ -219,7 +228,7 @@ def extract_tool_summary(tc_name, arguments):
             if summary:
                 return summary
     elif tc_name == "bash":
-        for field in ("i", "command"):
+        for field in ("i", "title", "command"):
             summary = truncate_inline(arguments.get(field), 160)
             if summary:
                 return summary
@@ -272,20 +281,74 @@ def extract_ask_summary(tc_id, arguments):
 
 
 def drop_pending_job(pending_jobs, tc_id=None, job_id=None):
+    dropped = False
     if tc_id is not None:
-        pending_jobs.pop(str(tc_id), None)
+        if pending_jobs.pop(str(tc_id), None) is not None:
+            dropped = True
     if job_id is not None:
         jid_str = str(job_id)
         to_drop = [
             key
             for key, val in pending_jobs.items()
-            if key == jid_str or str(val.get("jobId")) == jid_str
+            if key == jid_str
+            or key == f"pty:{jid_str}"
+            or str(val.get("jobId")) == jid_str
         ]
         for key in to_drop:
-            pending_jobs.pop(key, None)
+            if pending_jobs.pop(key, None) is not None:
+                dropped = True
+    return dropped
 
 
-def settle_jobs_from_details(pending_jobs, details, delivered=False):
+def drop_pty_terminal(pty_terminals, pending_jobs, job_id=None, terminal_url=None):
+    dropped_ids = set()
+    if job_id is not None:
+        jid_str = str(job_id)
+        if pty_terminals.pop(jid_str, None) is not None:
+            dropped_ids.add(jid_str)
+        dropped_ids.add(jid_str)
+    if terminal_url is not None:
+        turl_str = str(terminal_url)
+        for jid, info in list(pty_terminals.items()):
+            if info.get("terminal_url") == turl_str:
+                pty_terminals.pop(jid, None)
+                dropped_ids.add(jid)
+    dropped_pending = False
+    for jid in dropped_ids:
+        if drop_pending_job(pending_jobs, job_id=jid):
+            dropped_pending = True
+    return dropped_pending
+
+
+def pty_public_entry(term):
+    entry = {
+        "toolCallId": term.get("toolCallId"),
+        "toolName": term.get("toolName"),
+        "jobId": term.get("jobId"),
+        "type": term.get("type", "terminal"),
+    }
+    if term.get("started_at") is not None:
+        entry["started_at"] = term["started_at"]
+    if term.get("summary"):
+        entry["summary"] = term["summary"]
+    if term.get("monitored"):
+        entry["monitored"] = True
+    if term.get("wake_armed"):
+        entry["wake_armed"] = True
+    return entry
+
+
+def sync_pty_pending(pty_terminals, pending_jobs, job_id):
+    jid_str = str(job_id)
+    term = pty_terminals.get(jid_str)
+    pty_key = f"pty:{jid_str}"
+    if term and (term.get("monitored") or term.get("wake_armed")):
+        pending_jobs[pty_key] = pty_public_entry(term)
+    else:
+        pending_jobs.pop(pty_key, None)
+
+
+def settle_jobs_from_details(pending_jobs, details, delivered=False, pty_terminals=None):
     if not isinstance(details, dict):
         return
     jobs = details.get("jobs")
@@ -299,12 +362,16 @@ def settle_jobs_from_details(pending_jobs, details, delivered=False):
                     jid = job.get("id")
                 if jid is not None:
                     drop_pending_job(pending_jobs, job_id=jid)
+                    if pty_terminals is not None:
+                        pty_terminals.pop(str(jid), None)
     if delivered:
         top_jid = details.get("jobId")
         if top_jid is None:
             top_jid = details.get("id")
         if top_jid is not None:
             drop_pending_job(pending_jobs, job_id=top_jid)
+            if pty_terminals is not None:
+                pty_terminals.pop(str(top_jid), None)
     proc = details.get("proc")
     if isinstance(proc, dict):
         proc_jobs = proc.get("jobs")
@@ -316,6 +383,8 @@ def settle_jobs_from_details(pending_jobs, details, delivered=False):
                         jid = job.get("id")
                     if jid is not None:
                         drop_pending_job(pending_jobs, job_id=jid)
+                        if pty_terminals is not None:
+                            pty_terminals.pop(str(jid), None)
         single = proc.get("job")
         if isinstance(single, dict) and single.get("status") in DONE_ASYNC_STATES:
             jid = single.get("jobId")
@@ -323,6 +392,8 @@ def settle_jobs_from_details(pending_jobs, details, delivered=False):
                 jid = single.get("id")
             if jid is not None:
                 drop_pending_job(pending_jobs, job_id=jid)
+                if pty_terminals is not None:
+                    pty_terminals.pop(str(jid), None)
 
 
 def extract_text_from_content(content):
@@ -348,7 +419,11 @@ def parse_session_jsonl(session_file, max_chars=None):
     last_stop_reason = None
     stop_error_kind = None
     pending_jobs = {}
+    pty_terminals = {}
+    open_waits = set()
     open_asks = {}
+    open_ask_specs = {}
+    ask_results = {}
     tool_call_summaries = {}
     last_assistant_text = ""
     error_message = None
@@ -395,7 +470,10 @@ def parse_session_jsonl(session_file, max_chars=None):
 
                     if ctype in ("session_exit", "session_activation"):
                         pending_jobs.clear()
+                        pty_terminals.clear()
+                        open_waits.clear()
                         open_asks.clear()
+                        open_ask_specs.clear()
                         continue
 
                     if ctype == "subagent_reactivation":
@@ -438,9 +516,35 @@ def parse_session_jsonl(session_file, max_chars=None):
                             if ref is not None:
                                 drop_pending_job(pending_jobs, job_id=ref)
                     elif ctype == "async-result":
-                        settle_jobs_from_details(pending_jobs, details, delivered=True)
+                        settle_jobs_from_details(
+                            pending_jobs, details, delivered=True, pty_terminals=pty_terminals
+                        )
                         last_role = "async_result"
                         last_stop_reason = None
+                    elif ctype == "omp-actual-terminal-notice" and isinstance(details, dict):
+                        notices = details.get("notices")
+                        if isinstance(notices, list):
+                            woke_from_pending = False
+                            for notice in notices:
+                                if not isinstance(notice, dict):
+                                    continue
+                                n_kind = notice.get("kind")
+                                n_jid = notice.get("job_id")
+                                n_turl = notice.get("terminal_url")
+                                if n_kind in DONE_TERMINAL_NOTICE_KINDS and (
+                                    n_jid is not None or n_turl is not None
+                                ):
+                                    had_pending = drop_pty_terminal(
+                                        pty_terminals,
+                                        pending_jobs,
+                                        job_id=n_jid,
+                                        terminal_url=n_turl,
+                                    )
+                                    if had_pending and n_kind in WAKING_TERMINAL_NOTICE_KINDS:
+                                        woke_from_pending = True
+                            if woke_from_pending:
+                                last_role = "terminal_notice"
+                                last_stop_reason = None
                     continue
 
                 if etype != "message":
@@ -456,8 +560,12 @@ def parse_session_jsonl(session_file, max_chars=None):
                     stop_error_kind = None
                     error_message = None
                     open_asks.clear()
+                    open_ask_specs.clear()
+                    open_waits.clear()
                 elif role == "custom" and msg.get("customType") == "async-result":
-                    settle_jobs_from_details(pending_jobs, msg.get("details"), delivered=True)
+                    settle_jobs_from_details(
+                        pending_jobs, msg.get("details"), delivered=True, pty_terminals=pty_terminals
+                    )
                     last_role = "async_result"
                     last_stop_reason = None
                 elif role == "assistant":
@@ -490,17 +598,35 @@ def parse_session_jsonl(session_file, max_chars=None):
                                         summary = extract_tool_summary(tc_name, tc_args)
                                         if summary:
                                             tool_call_summaries[str(tc_id)] = summary
+                                if tc_name == "wait" and sr != "aborted":
+                                    wait_key = str(tc_id) if tc_id is not None else f"wait-{idx}"
+                                    open_waits.add(wait_key)
                                 if tc_name == "ask" and sr != "aborted":
                                     ask_key = str(tc_id) if tc_id is not None else f"ask-{idx}"
                                     open_asks[ask_key] = extract_ask_summary(tc_id, tc_args)
+                                    open_ask_specs[ask_key] = {
+                                        "key": ask_key,
+                                        "toolCallId": tc_id,
+                                        "arguments": tc_args if isinstance(tc_args, dict) else {},
+                                    }
                 elif role == "toolResult":
                     last_role = "toolResult"
                     last_stop_reason = None
                     tc_id = msg.get("toolCallId")
+                    tc_name = msg.get("toolName")
                     if tc_id is not None:
-                        open_asks.pop(str(tc_id), None)
-                    elif msg.get("toolName") == "ask":
-                        open_asks.clear()
+                        tc_key = str(tc_id)
+                        open_asks.pop(tc_key, None)
+                        open_ask_specs.pop(tc_key, None)
+                        open_waits.discard(tc_key)
+                        if tc_name == "ask":
+                            ask_results[tc_key] = extract_text_from_content(msg.get("content"))
+                    else:
+                        if tc_name == "ask":
+                            open_asks.clear()
+                            open_ask_specs.clear()
+                        elif tc_name == "wait":
+                            open_waits.clear()
                     details = msg.get("details")
                     if isinstance(details, dict):
                         if details.get("source") == "assistant_stop_error":
@@ -526,7 +652,7 @@ def parse_session_jsonl(session_file, max_chars=None):
                             if astate == "running":
                                 job_entry = {
                                     "toolCallId": tc_id,
-                                    "toolName": msg.get("toolName"),
+                                    "toolName": tc_name,
                                     "jobId": async_info.get("jobId"),
                                     "type": async_info.get("type"),
                                 }
@@ -542,12 +668,159 @@ def parse_session_jsonl(session_file, max_chars=None):
                                 pending_jobs[key] = job_entry
                             elif astate in DONE_ASYNC_STATES:
                                 drop_pending_job(pending_jobs, tc_id=key, job_id=async_info.get("jobId"))
-                        settle_jobs_from_details(pending_jobs, details, delivered=False)
+                        op = details.get("operation")
+                        if op in ("bash", "write_stdin"):
+                            pty_jid = details.get("job_id")
+                            turl = details.get("terminal_url")
+                            if (
+                                details.get("status") == "running"
+                                and details.get("running") is True
+                                and isinstance(pty_jid, str)
+                                and pty_jid
+                            ):
+                                existing = pty_terminals.get(pty_jid)
+                                summary = (
+                                    (existing.get("summary") if existing else None)
+                                    or (
+                                        tool_call_summaries.get(str(tc_id))
+                                        if tc_id is not None
+                                        else None
+                                    )
+                                    or truncate_inline(details.get("command"), 160)
+                                )
+                                mon_val = details.get("monitor")
+                                mon_started = isinstance(mon_val, str) and mon_val.startswith("started ")
+                                wake_armed = (
+                                    (existing.get("wake_armed", False) if existing else False)
+                                    or details.get("on_exit") == "wake"
+                                    or details.get("completion_notification") == "armed"
+                                )
+                                pty_terminals[pty_jid] = {
+                                    "toolCallId": existing.get("toolCallId") if existing else tc_id,
+                                    "toolName": existing.get("toolName") if existing else (tc_name or op),
+                                    "jobId": pty_jid,
+                                    "type": "terminal",
+                                    "started_at": existing.get("started_at") if existing else ts,
+                                    "summary": summary,
+                                    "terminal_url": turl if isinstance(turl, str) else (existing.get("terminal_url") if existing else None),
+                                    "monitored": (existing.get("monitored", False) if existing else False) or mon_started,
+                                    "wake_armed": wake_armed,
+                                }
+                                sync_pty_pending(pty_terminals, pending_jobs, pty_jid)
+                            elif details.get("status") == "exited" or details.get("running") is False:
+                                drop_pty_terminal(
+                                    pty_terminals,
+                                    pending_jobs,
+                                    job_id=pty_jid,
+                                    terminal_url=turl,
+                                )
+                        elif op == "kill_session" and details.get("status") == "killed":
+                            drop_pty_terminal(
+                                pty_terminals,
+                                pending_jobs,
+                                job_id=details.get("job_id"),
+                                terminal_url=details.get("terminal_url"),
+                            )
+                        elif tc_name == "monitor":
+                            m_jid = details.get("job_id")
+                            m_status = details.get("status")
+                            if isinstance(m_jid, str) and m_jid:
+                                if m_status == "started":
+                                    existing = pty_terminals.get(m_jid)
+                                    if existing is None:
+                                        existing = {
+                                            "toolCallId": tc_id,
+                                            "toolName": "monitor",
+                                            "jobId": m_jid,
+                                            "type": "terminal",
+                                            "started_at": ts,
+                                            "summary": tool_call_summaries.get(str(tc_id))
+                                            if tc_id is not None
+                                            else None,
+                                            "terminal_url": None,
+                                            "monitored": True,
+                                            "wake_armed": False,
+                                        }
+                                        pty_terminals[m_jid] = existing
+                                    else:
+                                        existing["monitored"] = True
+                                        if not existing.get("summary") and tc_id is not None:
+                                            existing["summary"] = tool_call_summaries.get(str(tc_id))
+                                    sync_pty_pending(pty_terminals, pending_jobs, m_jid)
+                                elif m_status == "cancelled":
+                                    if m_jid in pty_terminals:
+                                        pty_terminals[m_jid]["monitored"] = False
+                                        sync_pty_pending(pty_terminals, pending_jobs, m_jid)
+                                    else:
+                                        pending_jobs.pop(f"pty:{m_jid}", None)
+                                elif m_status == "error" and details.get("code") in (
+                                    "unknown_job",
+                                    "not_running",
+                                    "exited",
+                                ):
+                                    drop_pty_terminal(pty_terminals, pending_jobs, job_id=m_jid)
+                        elif tc_name == "set_on_exit":
+                            s_jid = details.get("job_id")
+                            if isinstance(s_jid, str) and s_jid:
+                                if details.get("found") is False or details.get("running") is False:
+                                    drop_pty_terminal(pty_terminals, pending_jobs, job_id=s_jid)
+                                elif details.get("wake_armed") is True or details.get("on_exit") == "wake":
+                                    existing = pty_terminals.get(s_jid)
+                                    if existing is None:
+                                        existing = {
+                                            "toolCallId": tc_id,
+                                            "toolName": "bash",
+                                            "jobId": s_jid,
+                                            "type": "terminal",
+                                            "started_at": ts,
+                                            "summary": truncate_inline(details.get("command"), 160),
+                                            "terminal_url": None,
+                                            "monitored": False,
+                                            "wake_armed": True,
+                                        }
+                                        pty_terminals[s_jid] = existing
+                                    else:
+                                        existing["wake_armed"] = True
+                                    sync_pty_pending(pty_terminals, pending_jobs, s_jid)
+                                elif details.get("wake_armed") is False or details.get("on_exit") == "none":
+                                    if s_jid in pty_terminals:
+                                        pty_terminals[s_jid]["wake_armed"] = False
+                                        sync_pty_pending(pty_terminals, pending_jobs, s_jid)
+                        elif tc_name == "list_sessions" and isinstance(details.get("sessions"), list):
+                            running_jids = {
+                                str(sess.get("job_id"))
+                                for sess in details["sessions"]
+                                if isinstance(sess, dict)
+                                and sess.get("job_id") is not None
+                                and sess.get("running") is True
+                            }
+                            for jid in list(pty_terminals.keys()):
+                                if jid not in running_jids:
+                                    drop_pty_terminal(pty_terminals, pending_jobs, job_id=jid)
+                        settle_jobs_from_details(
+                            pending_jobs, details, delivered=False, pty_terminals=pty_terminals
+                        )
+                        if (
+                            details.get("op") == "wait"
+                            and isinstance(details.get("jobs"), list)
+                            and len(details["jobs"]) == 0
+                            and not details.get("interrupted")
+                        ):
+                            for jid, info in list(pty_terminals.items()):
+                                if not info.get("monitored") and not info.get("wake_armed"):
+                                    pty_terminals.pop(jid, None)
     except OSError:
         return empty_parsed()
 
     if max_chars is not None and max_chars > 0 and len(last_assistant_text) > max_chars:
         last_assistant_text = last_assistant_text[-max_chars:]
+
+    visible_pending_jobs = list(pending_jobs.values())
+    if len(open_waits) > 0 and pty_terminals:
+        seen_jids = {str(j.get("jobId")) for j in visible_pending_jobs if j.get("jobId") is not None}
+        for jid, info in pty_terminals.items():
+            if jid not in seen_jids:
+                visible_pending_jobs.append(pty_public_entry(info))
 
     return {
         "exists": True,
@@ -555,10 +828,12 @@ def parse_session_jsonl(session_file, max_chars=None):
         "last_role": last_role,
         "last_stop_reason": last_stop_reason,
         "stop_error_kind": stop_error_kind,
-        "pending_jobs": list(pending_jobs.values()),
+        "pending_jobs": visible_pending_jobs,
         "blocked_ask": len(open_asks) > 0,
         "ask_tool_call_ids": list(open_asks.keys()),
         "pending_asks": list(open_asks.values()),
+        "open_ask_specs": list(open_ask_specs.values()),
+        "ask_results": ask_results,
         "last_assistant_text": last_assistant_text,
         "error_message": error_message,
         "last_event_at": last_event_at,
@@ -748,6 +1023,863 @@ def cmd_send(args):
             "state_file": sfile_path,
         }
     )
+
+
+class HtmlFormParser(HTMLParser):
+    IGNORED_INPUT_TYPES = frozenset(("hidden", "button", "submit", "reset", "file", "image"))
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.in_form = False
+        self.seen_form = False
+        self.form_depth = 0
+        self.has_booldeck = False
+        self.fields = []
+        self._groups = {}
+        self._label_stack = []
+        self._label_for = {}
+        self._select = None
+        self._option = None
+        self._textarea = None
+
+    def _active(self):
+        return self.in_form or not self.seen_form
+
+    def _clean_text(self, text):
+        return " ".join((text or "").split()).strip()
+
+    def handle_starttag(self, tag, attrs_list):
+        tag = tag.lower()
+        attrs = {k.lower(): ("" if v is None else v) for k, v in attrs_list}
+        if tag == "form":
+            if not self.seen_form:
+                self.seen_form = True
+                self.in_form = True
+                self.form_depth = 1
+            elif self.in_form:
+                self.form_depth += 1
+            return
+        if not self._active():
+            return
+        if tag == "booldeck":
+            self.has_booldeck = True
+            return
+        if tag == "label":
+            self._label_stack.append({"for": attrs.get("for"), "texts": [], "controls": []})
+            return
+        if tag == "select":
+            name = (attrs.get("name") or "").strip()
+            self._select = {
+                "kind": "choice",
+                "name": name,
+                "multi": "multiple" in attrs,
+                "select": True,
+                "other": False,
+                "options": [],
+            }
+            return
+        if tag == "option" and self._select is not None:
+            self._option = {
+                "value": attrs.get("value"),
+                "checked": "selected" in attrs,
+                "disabled": "disabled" in attrs,
+                "texts": [],
+            }
+            return
+        if tag == "textarea":
+            name = (attrs.get("name") or "").strip()
+            self._textarea = {
+                "kind": "text",
+                "name": name,
+                "multiline": True,
+                "texts": [],
+            }
+            return
+        if tag == "input":
+            itype = (attrs.get("type") or "text").strip().lower()
+            if itype in self.IGNORED_INPUT_TYPES:
+                return
+            name = (attrs.get("name") or "").strip()
+            if not name:
+                return
+            if itype in ("radio", "checkbox"):
+                key = (itype, name)
+                field = self._groups.get(key)
+                if field is None:
+                    field = {
+                        "kind": "choice",
+                        "name": name,
+                        "multi": itype == "checkbox",
+                        "select": False,
+                        "other": False,
+                        "options": [],
+                    }
+                    self._groups[key] = field
+                    self.fields.append(field)
+                opt = {
+                    "value": attrs.get("value", "on"),
+                    "label": "",
+                    "checked": "checked" in attrs,
+                    "disabled": "disabled" in attrs,
+                    "_id": attrs.get("id"),
+                }
+                field["options"].append(opt)
+                if self._label_stack:
+                    self._label_stack[-1]["controls"].append(opt)
+            else:
+                self.fields.append(
+                    {
+                        "kind": "text",
+                        "name": name,
+                        "multiline": False,
+                        "value": attrs.get("value", ""),
+                    }
+                )
+
+    def handle_data(self, data):
+        if not self._active():
+            return
+        if self._option is not None:
+            self._option["texts"].append(data)
+        if self._textarea is not None:
+            self._textarea["texts"].append(data)
+        if self._label_stack:
+            self._label_stack[-1]["texts"].append(data)
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if tag == "form" and self.in_form:
+            self.form_depth -= 1
+            if self.form_depth <= 0:
+                self.in_form = False
+            return
+        if not self._active():
+            return
+        if tag == "option" and self._option is not None and self._select is not None:
+            text = self._clean_text("".join(self._option["texts"]))
+            val = self._option["value"]
+            if val is None:
+                val = text
+            self._select["options"].append(
+                {
+                    "value": val,
+                    "label": text or val,
+                    "checked": self._option["checked"],
+                    "disabled": self._option["disabled"],
+                }
+            )
+            self._option = None
+            return
+        if tag == "select" and self._select is not None:
+            if self._select["name"]:
+                self.fields.append(self._select)
+            self._select = None
+            return
+        if tag == "textarea" and self._textarea is not None:
+            if self._textarea["name"]:
+                self.fields.append(
+                    {
+                        "kind": "text",
+                        "name": self._textarea["name"],
+                        "multiline": True,
+                        "value": "".join(self._textarea["texts"]),
+                    }
+                )
+            self._textarea = None
+            return
+        if tag == "label" and self._label_stack:
+            lbl = self._label_stack.pop()
+            text = self._clean_text("".join(lbl["texts"]))
+            if lbl.get("for") and text:
+                self._label_for[lbl["for"]] = text
+            for ctrl in lbl["controls"]:
+                if not ctrl["label"] and text:
+                    ctrl["label"] = text
+
+    def finalize(self):
+        reachable = []
+        for field in self.fields:
+            if field["kind"] == "text":
+                reachable.append(field)
+                continue
+            for opt in field["options"]:
+                oid = opt.pop("_id", None)
+                if not opt["label"] and oid and oid in self._label_for:
+                    opt["label"] = self._label_for[oid]
+                if not opt["label"]:
+                    opt["label"] = opt["value"]
+            if not field["select"]:
+                field["other"] = len(field["options"]) >= 2 and not any(
+                    OTHER_LABEL_RE.match(o["label"]) for o in field["options"]
+                )
+            has_enabled = any(not o["disabled"] for o in field["options"])
+            if has_enabled or (field["other"] and not field["select"]):
+                reachable.append(field)
+        return reachable
+
+
+def parse_ask_fields(arguments):
+    if not isinstance(arguments, dict):
+        return None, "pending ask arguments are not an object"
+    questions = arguments.get("questions")
+    if isinstance(questions, list) and len(questions) > 0:
+        is_ask_more = any(
+            isinstance(q, dict) and isinstance(q.get("brief"), dict) for q in questions
+        )
+        fields = []
+        for i, q in enumerate(questions):
+            if not isinstance(q, dict):
+                continue
+            raw_id = q.get("id")
+            fid = raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else f"q{i + 1}"
+            raw_opts = q.get("options")
+            if not isinstance(raw_opts, list) or len(raw_opts) == 0:
+                fields.append({"kind": "text", "name": fid, "multiline": True, "value": ""})
+                continue
+            opts = []
+            recommended = q.get("recommended")
+            for opt_idx, opt in enumerate(raw_opts):
+                if isinstance(opt, dict):
+                    label = opt.get("label")
+                    if not isinstance(label, str) or not label.strip():
+                        continue
+                    label = label.strip()
+                    value = opt.get("value")
+                    value = value.strip() if isinstance(value, str) and value.strip() else label
+                elif isinstance(opt, str) and opt.strip():
+                    label = opt.strip()
+                    value = label
+                else:
+                    continue
+                opts.append(
+                    {
+                        "label": label,
+                        "value": value,
+                        "checked": (not is_ask_more) and recommended == opt_idx,
+                        "disabled": False,
+                    }
+                )
+            has_other = len(opts) >= 2 and not any(
+                OTHER_LABEL_RE.match(o["label"]) for o in opts
+            )
+            fields.append(
+                {
+                    "kind": "choice",
+                    "name": fid,
+                    "multi": bool(q.get("multi", False)),
+                    "select": False,
+                    "other": has_other,
+                    "options": opts,
+                }
+            )
+        if not fields:
+            return None, "pending ask has no answerable questions"
+        return fields, None
+
+    html = arguments.get("html")
+    if isinstance(html, str) and html.strip():
+        parser = HtmlFormParser()
+        parser.feed(html)
+        parser.close()
+        if parser.has_booldeck:
+            return None, "booldeck swipe cards are not supported by tern-omp answer"
+        fields = parser.finalize()
+        if not fields:
+            return None, "HTML form has no reachable named controls"
+        return fields, None
+
+    return None, "pending ask has neither questions[] nor html form"
+
+
+def resolve_option_index(enabled_options, selector, field_name):
+    avail = [f"{i + 1}: {o['label']}" for i, o in enumerate(enabled_options)]
+    if isinstance(selector, bool):
+        return None, f"question '{field_name}': boolean is not a valid option selector"
+    if isinstance(selector, int) or (isinstance(selector, str) and selector.strip().isdigit()):
+        idx_1 = int(selector) if isinstance(selector, int) else int(selector.strip())
+        if idx_1 < 1 or idx_1 > len(enabled_options):
+            return (
+                None,
+                f"question '{field_name}': option index {idx_1} out of range 1..{len(enabled_options)} (available: {avail})",
+            )
+        return idx_1 - 1, None
+    if not isinstance(selector, str) or not selector.strip():
+        return None, f"question '{field_name}': empty option selector (available: {avail})"
+    needle = selector.strip()
+    exact = [
+        i for i, o in enumerate(enabled_options) if o["label"] == needle or o["value"] == needle
+    ]
+    if len(exact) == 1:
+        return exact[0], None
+    lower = needle.lower()
+    ci_exact = [
+        i
+        for i, o in enumerate(enabled_options)
+        if o["label"].lower() == lower or o["value"].lower() == lower
+    ]
+    if len(ci_exact) == 1:
+        return ci_exact[0], None
+    substr = [
+        i
+        for i, o in enumerate(enabled_options)
+        if lower in o["label"].lower() or lower in o["value"].lower()
+    ]
+    if len(substr) == 1:
+        return substr[0], None
+    if len(substr) > 1:
+        matched = [f"{i + 1}: {enabled_options[i]['label']}" for i in substr]
+        return (
+            None,
+            f"question '{field_name}': option selector '{needle}' is ambiguous; matched {matched}",
+        )
+    return (
+        None,
+        f"question '{field_name}': option '{needle}' did not match any option (available: {avail})",
+    )
+
+
+def build_answer_specs(args, fields):
+    has_single_flags = bool(
+        args.options or args.other is not None or args.text is not None or args.note is not None
+    )
+    has_multi_flags = args.answers_json is not None or args.answers_file is not None
+    if args.answers_json is not None and args.answers_file is not None:
+        return None, "pass either --answers-json or --answers-file, not both"
+    if has_single_flags and has_multi_flags:
+        return (
+            None,
+            "cannot combine --answers-json/--answers-file with --option/--other/--text/--note",
+        )
+    if not has_single_flags and not has_multi_flags:
+        return (
+            None,
+            "provide an answer via --option, --other, --text, --answers-json, or --answers-file",
+        )
+
+    if has_single_flags:
+        if len(fields) != 1:
+            ids = [f["name"] for f in fields]
+            return (
+                None,
+                f"pending ask has {len(fields)} questions ({ids}); use --answers-json or --answers-file to answer all questions",
+            )
+        spec = {}
+        if args.options:
+            if len(args.options) == 1 and not fields[0].get("multi"):
+                spec["option"] = args.options[0]
+            else:
+                spec["options"] = list(args.options)
+        if args.other is not None:
+            spec["other"] = args.other
+        if args.text is not None:
+            spec["text"] = args.text
+        if args.note is not None:
+            spec["note"] = args.note
+        return [spec], None
+
+    raw_json = args.answers_json
+    if args.answers_file is not None:
+        abs_file = os.path.abspath(args.answers_file)
+        if not os.path.isfile(abs_file):
+            return None, f"answers file not found: {args.answers_file}"
+        try:
+            with open(abs_file, "r", encoding="utf-8") as fh:
+                raw_json = fh.read()
+        except OSError as exc:
+            return None, f"failed to read answers file: {exc}"
+    try:
+        loaded = json.loads(raw_json)
+    except Exception as exc:
+        return None, f"invalid JSON in answers payload: {exc}"
+
+    if isinstance(loaded, list):
+        if len(loaded) != len(fields):
+            ids = [f["name"] for f in fields]
+            return (
+                None,
+                f"answers array length ({len(loaded)}) does not match pending ask question count ({len(fields)}: {ids})",
+            )
+        specs = []
+        for i, item in enumerate(loaded):
+            if not isinstance(item, dict):
+                return None, f"answers[{i}] must be a JSON object"
+            if "id" in item and str(item["id"]) != fields[i]["name"]:
+                return (
+                    None,
+                    f"answers[{i}].id ('{item['id']}') does not match question '{fields[i]['name']}'",
+                )
+            specs.append(item)
+        return specs, None
+
+    if isinstance(loaded, dict):
+        field_names = [f["name"] for f in fields]
+        unknown = [k for k in loaded.keys() if k not in field_names]
+        if unknown:
+            return (
+                None,
+                f"unknown question id(s) in answers map: {unknown} (expected: {field_names})",
+            )
+        missing = [name for name in field_names if name not in loaded]
+        if missing:
+            return None, f"missing answer(s) for question id(s): {missing}"
+        specs = []
+        for name in field_names:
+            item = loaded[name]
+            if not isinstance(item, dict):
+                return None, f"answer for '{name}' must be a JSON object"
+            specs.append(item)
+        return specs, None
+
+    return None, "answers JSON must be an array or an object keyed by question id"
+
+
+def plan_answer_steps(fields, specs):
+    steps = []
+    answered_summary = []
+    sole = len(fields) == 1
+
+    def add_keys(combo, count=1):
+        for _ in range(count):
+            steps.append({"op": "keys", "args": [combo]})
+
+    def add_paste(text):
+        steps.append({"op": "paste", "text": text})
+
+    for field, spec in zip(fields, specs):
+        fname = field["name"]
+        if field["kind"] == "text":
+            for bad in ("option", "options", "other", "note", "notes"):
+                if bad in spec and spec[bad] is not None:
+                    return (
+                        None,
+                        None,
+                        f"question '{fname}' is a text field; use 'text' instead of '{bad}'",
+                    )
+            if "text" not in spec or not isinstance(spec["text"], str):
+                return None, None, f"question '{fname}' is a text field and requires a string 'text'"
+            text_val = spec["text"]
+            if text_val != "":
+                add_paste(text_val)
+            add_keys("Return")
+            answered_summary.append({"id": fname, "kind": "text", "text": text_val})
+            continue
+
+        if "text" in spec and spec["text"] is not None:
+            return (
+                None,
+                None,
+                f"question '{fname}' is a choice field; use 'other' for free-text Other or 'note' for an option note",
+            )
+
+        enabled = [o for o in field["options"] if not o["disabled"]]
+        if not field["multi"]:
+            raw_checked = [i for i, o in enumerate(enabled) if o["checked"]]
+            initial_checked = {raw_checked[-1]} if raw_checked else set()
+            start_pos = raw_checked[-1] if raw_checked else 0
+        else:
+            initial_checked = {i for i, o in enumerate(enabled) if o["checked"]}
+            start_pos = min(initial_checked) if initial_checked else 0
+
+        if field["select"] and not field["multi"]:
+            if "other" in spec and spec["other"] is not None:
+                return None, None, f"question '{fname}' is a <select> dropdown and has no Other row"
+            opt_sel = spec.get("option")
+            if opt_sel is None and isinstance(spec.get("options"), list) and len(spec["options"]) == 1:
+                opt_sel = spec["options"][0]
+            if opt_sel is None:
+                return None, None, f"question '{fname}' requires 'option'"
+            target_pos, err = resolve_option_index(enabled, opt_sel, fname)
+            if err:
+                return None, None, err
+            delta = target_pos - start_pos
+            if delta > 0:
+                add_keys("Right", delta)
+            elif delta < 0:
+                add_keys("Left", -delta)
+            note_val = spec.get("note")
+            if note_val is not None:
+                if not isinstance(note_val, str) or not note_val.strip():
+                    return None, None, f"question '{fname}': 'note' must be a non-empty string"
+                add_keys("Alt-n")
+                add_paste(note_val)
+                add_keys("Return")
+            add_keys("Return")
+            entry = {
+                "id": fname,
+                "kind": "select",
+                "selected": [enabled[target_pos]["label"]],
+            }
+            if note_val is not None:
+                entry["note"] = note_val
+            answered_summary.append(entry)
+            continue
+
+        if not field["multi"]:
+            has_opt = spec.get("option") is not None or (
+                isinstance(spec.get("options"), list) and len(spec["options"]) > 0
+            )
+            has_other = spec.get("other") is not None
+            if has_opt and has_other:
+                return (
+                    None,
+                    None,
+                    f"question '{fname}' is single-choice; specify either 'option' or 'other', not both",
+                )
+            if not has_opt and not has_other:
+                return None, None, f"question '{fname}' requires 'option' or 'other'"
+            if has_other:
+                if not field["other"]:
+                    return None, None, f"question '{fname}' does not have an Other free-text row"
+                other_val = spec["other"]
+                if not isinstance(other_val, str) or not other_val.strip():
+                    return None, None, f"question '{fname}': 'other' must be a non-empty string"
+                if spec.get("note") is not None or spec.get("notes") is not None:
+                    return None, None, f"question '{fname}': cannot attach 'note' to the Other row"
+                other_pos = len(enabled)
+                delta = other_pos - start_pos
+                if delta > 0:
+                    add_keys("Down", delta)
+                add_paste(other_val)
+                add_keys("Return")
+                answered_summary.append(
+                    {"id": fname, "kind": "radio", "selected": [], "other": other_val}
+                )
+                continue
+
+            if spec.get("options") is not None:
+                if not isinstance(spec["options"], list) or len(spec["options"]) != 1:
+                    return (
+                        None,
+                        None,
+                        f"question '{fname}' is single-choice; pass exactly one option",
+                    )
+                opt_sel = spec["options"][0]
+            else:
+                opt_sel = spec["option"]
+            target_pos, err = resolve_option_index(enabled, opt_sel, fname)
+            if err:
+                return None, None, err
+            delta = target_pos - start_pos
+            if delta > 0:
+                add_keys("Down", delta)
+            elif delta < 0:
+                add_keys("Up", -delta)
+            note_val = spec.get("note")
+            if note_val is not None:
+                if not isinstance(note_val, str) or not note_val.strip():
+                    return None, None, f"question '{fname}': 'note' must be a non-empty string"
+                add_keys("n")
+                add_paste(note_val)
+                add_keys("Return")
+            add_keys("Return")
+            entry = {
+                "id": fname,
+                "kind": "radio",
+                "selected": [enabled[target_pos]["label"]],
+            }
+            if note_val is not None:
+                entry["note"] = note_val
+            answered_summary.append(entry)
+            continue
+
+        # Multi-select checkbox group
+        raw_sels = []
+        if spec.get("option") is not None:
+            raw_sels.append(spec["option"])
+        if spec.get("options") is not None:
+            if not isinstance(spec["options"], list):
+                return None, None, f"question '{fname}': 'options' must be a list"
+            raw_sels.extend(spec["options"])
+        desired = set()
+        desired_ordered = []
+        for sel in raw_sels:
+            idx, err = resolve_option_index(enabled, sel, fname)
+            if err:
+                return None, None, err
+            if idx not in desired:
+                desired.add(idx)
+                desired_ordered.append(idx)
+
+        other_val = spec.get("other")
+        if other_val is not None:
+            if not field["other"]:
+                return None, None, f"question '{fname}' does not have an Other free-text row"
+            if not isinstance(other_val, str) or not other_val.strip():
+                return None, None, f"question '{fname}': 'other' must be a non-empty string"
+
+        if not desired and other_val is None:
+            return (
+                None,
+                None,
+                f"question '{fname}' is multi-choice; select at least one option or provide 'other'",
+            )
+
+        note_map = {}
+        if spec.get("note") is not None:
+            if not isinstance(spec["note"], str) or not spec["note"].strip():
+                return None, None, f"question '{fname}': 'note' must be a non-empty string"
+            if not desired_ordered:
+                return (
+                    None,
+                    None,
+                    f"question '{fname}': cannot attach 'note' without selecting an option",
+                )
+            note_map[desired_ordered[-1]] = spec["note"]
+        if spec.get("notes") is not None:
+            if not isinstance(spec["notes"], dict):
+                return None, None, f"question '{fname}': 'notes' must be an object mapping option to text"
+            for k, v in spec["notes"].items():
+                if not isinstance(v, str) or not v.strip():
+                    return None, None, f"question '{fname}': note for '{k}' must be a non-empty string"
+                idx, err = resolve_option_index(enabled, k, fname)
+                if err:
+                    return None, None, err
+                if idx not in desired:
+                    return (
+                        None,
+                        None,
+                        f"question '{fname}': note target '{k}' must also be selected",
+                    )
+                note_map[idx] = v
+
+        to_toggle = initial_checked ^ desired
+        visit = sorted(to_toggle | set(note_map.keys()))
+        cur = start_pos
+        for pos in visit:
+            if pos > cur:
+                add_keys("Down", pos - cur)
+            elif pos < cur:
+                add_keys("Up", cur - pos)
+            cur = pos
+            if pos in to_toggle:
+                add_keys("Space")
+            if pos in note_map:
+                add_keys("n")
+                add_paste(note_map[pos])
+                add_keys("Return")
+
+        if other_val is not None:
+            other_pos = len(enabled)
+            if other_pos > cur:
+                add_keys("Down", other_pos - cur)
+            add_paste(other_val)
+            add_keys("Return")
+        else:
+            add_keys("Return")
+
+        entry = {
+            "id": fname,
+            "kind": "checkbox",
+            "selected": [enabled[i]["label"] for i in sorted(desired)],
+        }
+        if other_val is not None:
+            entry["other"] = other_val
+        if note_map:
+            entry["notes"] = {enabled[i]["label"]: txt for i, txt in note_map.items()}
+        answered_summary.append(entry)
+
+    if not sole:
+        add_keys("Return")
+
+    return steps, answered_summary, None
+
+
+def cmd_answer(args):
+    block_str = str(args.block)
+    state = load_state(args.state_dir, block_str)
+    window = resolve_window(args.window, state)
+
+    pane, inspect_ok, err, _ = inspect_pane(block_str, window=window)
+    if not inspect_ok:
+        fail_json(f"tern inspect failed: {err}", code=2)
+    if pane is None:
+        fail_json(f"pane not found: {block_str}")
+    if pane.get("exited") is not None:
+        fail_json(
+            f"pane has already exited with code {pane.get('exited')}",
+            extra={"exited": pane.get("exited")},
+        )
+
+    omp_session_file = pane.get("omp_session_file") or state.get("omp_session_file") or ""
+    parsed = parse_session_jsonl(omp_session_file)
+    working = bool(pane.get("working", False))
+    quiet_ms = pane.get("quiet_ms")
+
+    if not parsed["blocked_ask"] or not parsed["open_ask_specs"]:
+        fail_json(
+            "pane has no open ask in JSONL (not in blocked_ask state)",
+            extra={
+                "block": block_str,
+                "working": working,
+                "quiet_ms": quiet_ms,
+                "blocked_ask": False,
+                "pending_asks": parsed["pending_asks"],
+            },
+        )
+
+    if not args.force and not is_ask_blocked(parsed, working, quiet_ms):
+        fail_json(
+            "ask is not yet settled in blocked_ask state (readability gate may still be running; retry once quiet_ms >= 5000 or working == false, or pass --force)",
+            extra={
+                "block": block_str,
+                "working": working,
+                "quiet_ms": quiet_ms,
+                "blocked_ask": True,
+                "pending_asks": parsed["pending_asks"],
+            },
+        )
+
+    open_specs = parsed["open_ask_specs"]
+    target_spec = None
+    if args.tool_call_id is not None:
+        for item in open_specs:
+            if str(item.get("toolCallId")) == str(args.tool_call_id):
+                target_spec = item
+                break
+        if target_spec is None:
+            fail_json(
+                f"toolCallId '{args.tool_call_id}' not found in pending_asks",
+                extra={"pending_asks": parsed["pending_asks"]},
+            )
+    elif len(open_specs) == 1:
+        target_spec = open_specs[0]
+    else:
+        fail_json(
+            "multiple open asks found; pass --tool-call-id to disambiguate",
+            extra={"pending_asks": parsed["pending_asks"]},
+        )
+
+    fields, parse_err = parse_ask_fields(target_spec.get("arguments"))
+    if parse_err:
+        fail_json(parse_err, extra={"toolCallId": target_spec.get("toolCallId")})
+
+    specs, spec_err = build_answer_specs(args, fields)
+    if spec_err:
+        fail_json(
+            spec_err,
+            extra={
+                "toolCallId": target_spec.get("toolCallId"),
+                "pending_asks": parsed["pending_asks"],
+            },
+        )
+
+    steps, answered_summary, plan_err = plan_answer_steps(fields, specs)
+    if plan_err:
+        fail_json(
+            plan_err,
+            extra={
+                "toolCallId": target_spec.get("toolCallId"),
+                "pending_asks": parsed["pending_asks"],
+            },
+        )
+
+    if args.dry_run:
+        emit_json(
+            {
+                "ok": True,
+                "dry_run": True,
+                "block": block_str,
+                "toolCallId": target_spec.get("toolCallId"),
+                "answered": answered_summary,
+                "steps": steps,
+            }
+        )
+        return
+
+    for step in steps:
+        if step["op"] == "keys":
+            proc = run_tern(
+                with_window(["send", block_str, "keys", *step["args"], "--json"], window)
+            )
+            if proc.returncode != 0:
+                err_msg = (proc.stderr or proc.stdout or "tern send keys failed").strip()
+                fail_json(
+                    f"failed to send keys {step['args']}: {err_msg}",
+                    extra={"steps": steps, "answered": answered_summary},
+                )
+            if KEY_STEP_DELAY_SEC > 0:
+                time.sleep(KEY_STEP_DELAY_SEC)
+        elif step["op"] == "paste":
+            if PASTE_STEP_DELAY_SEC > 0:
+                time.sleep(PASTE_STEP_DELAY_SEC)
+            proc = run_tern(
+                with_window(["send", block_str, "paste", step["text"], "--json"], window)
+            )
+            if proc.returncode != 0:
+                err_msg = (proc.stderr or proc.stdout or "tern send paste failed").strip()
+                fail_json(
+                    f"failed to paste answer text: {err_msg}",
+                    extra={"steps": steps, "answered": answered_summary},
+                )
+            if PASTE_STEP_DELAY_SEC > 0:
+                time.sleep(PASTE_STEP_DELAY_SEC)
+
+    verify_timeout = 0.0 if args.no_verify else max(0.0, float(args.verify_timeout))
+    ask_key = target_spec.get("key")
+    tc_id = target_spec.get("toolCallId")
+
+    if verify_timeout <= 0.0:
+        emit_json(
+            {
+                "ok": True,
+                "block": block_str,
+                "toolCallId": tc_id,
+                "answered": answered_summary,
+                "steps": steps,
+                "verified": False,
+                "ask_cleared": None,
+            }
+        )
+        return
+
+    deadline = time.monotonic() + verify_timeout
+    ask_cleared = False
+    ask_result_summary = None
+    last_sfile = omp_session_file
+    while True:
+        cur_pane, cur_ok, _, _ = inspect_pane(block_str, window=window)
+        if cur_ok and cur_pane is not None:
+            sfile_now = cur_pane.get("omp_session_file") or last_sfile
+            if sfile_now:
+                last_sfile = sfile_now
+        cur_parsed = parse_session_jsonl(last_sfile)
+        if ask_key not in cur_parsed["ask_tool_call_ids"]:
+            ask_cleared = True
+            if tc_id is not None and str(tc_id) in cur_parsed["ask_results"]:
+                ask_result_summary = truncate_inline(cur_parsed["ask_results"][str(tc_id)], 320)
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.25, remaining))
+
+    if not ask_cleared:
+        fail_json(
+            f"ask '{tc_id}' remained open after {verify_timeout:.1f}s; check surface_tail before retrying",
+            code=1,
+            extra={
+                "block": block_str,
+                "toolCallId": tc_id,
+                "answered": answered_summary,
+                "steps": steps,
+                "verified": True,
+                "ask_cleared": False,
+                "surface_tail": get_surface_tail(block_str, 40, window=window),
+            },
+        )
+
+    payload = {
+        "ok": True,
+        "block": block_str,
+        "toolCallId": tc_id,
+        "answered": answered_summary,
+        "steps": steps,
+        "verified": True,
+        "ask_cleared": True,
+    }
+    if ask_result_summary:
+        payload["ask_result_summary"] = ask_result_summary
+    emit_json(payload)
 
 
 def cmd_status(args):
@@ -1151,6 +2283,57 @@ def build_parser():
     p_send.add_argument("--state-dir", default=DEFAULT_STATE_DIR, help="State directory")
     p_send.add_argument("--window", default=None, help="Target Tern window key")
     p_send.set_defaults(func=cmd_send)
+
+    p_answer = sub.add_parser(
+        "answer",
+        help="Deterministically answer an active blocked_ask card using exact HtmlFormModel keys",
+    )
+    p_answer.add_argument("block", help="Target Tern block id")
+    p_answer.add_argument(
+        "--option",
+        dest="options",
+        action="append",
+        default=[],
+        help="1-based option index or label (repeatable for checkbox multi-select)",
+    )
+    p_answer.add_argument("--other", default=None, help="Free-text answer for the Other… row")
+    p_answer.add_argument("--text", default=None, help="Free-text answer for an input/textarea field")
+    p_answer.add_argument("--note", default=None, help="Optional note attached to the selected option")
+    p_answer.add_argument(
+        "--answers-json",
+        default=None,
+        help="JSON array or {question_id: spec} object for multi-question asks",
+    )
+    p_answer.add_argument(
+        "--answers-file",
+        default=None,
+        help="Path to JSON file containing multi-question answers",
+    )
+    p_answer.add_argument("--tool-call-id", default=None, help="Expected pending ask toolCallId")
+    p_answer.add_argument(
+        "--verify-timeout",
+        type=float,
+        default=5.0,
+        help="Seconds to verify ask toolResult lands in JSONL (0 skips verification)",
+    )
+    p_answer.add_argument(
+        "--no-verify",
+        action="store_true",
+        help="Skip post-send JSONL verification",
+    )
+    p_answer.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate and emit planned key/paste steps without sending",
+    )
+    p_answer.add_argument(
+        "--force",
+        action="store_true",
+        help="Allow answering while working=true and quiet_ms < 5000",
+    )
+    p_answer.add_argument("--state-dir", default=DEFAULT_STATE_DIR, help="State directory")
+    p_answer.add_argument("--window", default=None, help="Target Tern window key")
+    p_answer.set_defaults(func=cmd_answer)
 
     p_status = sub.add_parser("status", help="Inspect non-blocking omp block status")
     p_status.add_argument("block", help="Target Tern block id")
