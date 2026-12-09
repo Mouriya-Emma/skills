@@ -50,7 +50,7 @@ description: >-
 
 严禁手搓 `tern wait --until idle=MS` 或临时轮询，统一用 `tern-omp`。全分支输出 JSON（报错向 stderr 输出 JSON 并返回非零退出码），可用 `--help` 核对，**禁猜未定义子命令（无 `tail`/`screen`）**。
 
-**`ask` 默认走 HTTP Broker（自动探测回退）**：`start` 探测 `omp --help` 是否含 `--afk-solver`：支持则拉起专属 Broker 并传 `--afk-solver <url>`，`wait` 以 `status: "ask"` 唤醒、`answer <askId> --file <reply> --then-wait <block>` 闭环作答；不支持（如 `omp/19.4.9`）则自动回退非 Broker 模式并标注 `broker_fallback_reason: "omp_missing_afk_solver"`（也可 `--no-broker`），`ask` 以 `blocked_ask` 走参考文档第 4.2–4.4 节表单作答。协议见 [参考文档第 4.1 节](references/omp-jsonl-and-recovery.md)。
+**`ask` 默认走 HTTP Broker**：`start` 默认拉起专属 Broker 并传 `--afk-solver <url>`（由 `omp-ask-ng` 插件注册，不出现在 `omp --help`），`wait` 以 `status: "ask"` 唤醒、`answer <askId> --file <reply> --then-wait <block>` 闭环作答；显式传 `--no-broker`（或无 Broker 历史会话）时，`ask` 以 `blocked_ask` 走参考文档第 4.2–4.4 节表单作答。协议见 [参考文档第 4.1 节](references/omp-jsonl-and-recovery.md)。
 
 ### 3.1 八个精确子命令
 
@@ -58,7 +58,7 @@ description: >-
 
 | 子命令 | 精确签名 | 关键行为与返回 |
 |---|---|---|
-| `start` | `tern-omp start --name <sess> --cwd <dir> [--prompt-file <file>] [--idle] [--state-dir …] [--window <key>] [--no-broker \| --broker-url <url> [--broker-token-file <file>]] [-- omp-args...]` | 未传 `--idle` 须给存在的 `--prompt-file`（`@<abs_file>` 传给 omp）。默认探测 `omp --help` 含 `--afk-solver` 时拉起专属 Broker；缺失则自动回退非 Broker 模式并标注 `broker_fallback_reason: "omp_missing_afk_solver"`。`--broker-url` 接外部 Broker（`stop` 不停），`--no-broker` 禁用 Broker。返回 `{ok, session_name, session_id, block, baseline_users, state_file}` 及 `broker_*` 或回退字段。 |
+| `start` | `tern-omp start --name <sess> --cwd <dir> [--prompt-file <file>] [--idle] [--state-dir …] [--window <key>] [--no-broker \| --broker-url <url> [--broker-token-file <file>]] [-- omp-args...]` | 未传 `--idle` 须给存在的 `--prompt-file`（`@<abs_file>` 传给 omp）。默认在 `127.0.0.1:0` 拉起专属 Broker 并经 `--afk-solver` + `OMP_AFK_SOLVER_TOKEN_FILE` 启动 omp；`--broker-url` 接外部 Broker（`stop` 不停），`--no-broker` 禁用 Broker。返回 `{ok, session_name, session_id, block, baseline_users, state_file}` 及 `broker_*` 字段。 |
 | `send` | `tern-omp send <block> [<file> \| --prompt-file <file>] [--raw-paste] [--state-dir …] [--window <key>]` | 二选一必须给已存在的文件（禁传裸字符串）。先刷新 `baseline_users`；`<= 4096` 字节或 `--raw-paste` 时整段 `paste` + `Return`，更大文件改发短指令令 OMP 读绝对路径（`mode: "file_pointer"`）。 |
 | `broker` | `tern-omp broker --listen <host:port> [--token-env <VAR> \| --token-file <PATH>] [--state-file <PATH>] [--keepalive 15]` | 前台常驻 HTTP v1 ask Broker，仅跨机时手工在对端为每个会话起一个；非回环地址无 token 拒启（exit 2），启用 token 后错 Bearer 一律 `401`。 |
 | `answer` | Broker 模式：`tern-omp answer <askId> (--file <reply.md> \| --reply <text>) [--block <block> \| --broker-url <url> [--broker-token-file <file>]] [--then-wait <block>] [--timeout 1200] [--interval 5] [--settle 2] [--max-chars 12000] [--surface-lines 80] [--state-dir …] [--window <key>]`<br>表单模式（仅无 Broker 会话）：`tern-omp answer <block> [--option <1-based\|label>]... [--other <text>] [--text <text>] [--note <text>] [--answers-json <json>\|--answers-file <file>] [--tool-call-id <id>] [--verify-timeout 5] [--no-verify] [--dry-run] [--force] [--state-dir …] [--window <key>]` | 给 `--file`/`--reply` 即 Broker 模式：向 Broker 提交自然语言答复；无 `--then-wait` 返回 `{ok, mode: "broker", ask_id, status: "answered", broker_url}`，有 `--then-wait` 则接着等，输出与退出码同 `wait` 并附 `answered_ask_id`；失败 stderr JSON、exit 1。表单模式按 `HtmlFormModel` 键位应答 `blocked_ask` 并核验 `ask_cleared`（严禁手搓 `tern send keys`），挂 Broker 的会话直接拒绝。 |
@@ -154,7 +154,7 @@ Coordinator 调用 `swarm{action: "add", name: "<worker-name>", brief: ...}` 时
 
 【必须遵守的工具与精确命令】
 统一使用 `~/.gemini/config/plugins/agent-skills/skills/tern-omp-lead/scripts/tern-omp`（下称 `T`），仅 8 个子命令，均带 `--state-dir /tmp/<run>/state`（`broker` 除外）：
-- `start --name <sess> --cwd <dir> --prompt-file <file>`（自动探测 `--afk-solver`，旧版 `omp` 自动回退非 Broker 模式并标 `broker_fallback_reason`；跨机加 `--broker-url <url> --broker-token-file <file>`）
+- `start --name <sess> --cwd <dir> --prompt-file <file>`（默认起专属 Broker；无 `omp-ask-ng` 插件时加 `--no-broker`，跨机加 `--broker-url <url> --broker-token-file <file>`）
 - `send <block> <file>`（必须是已存在文件，禁传裸字符串）
 - `broker --listen <host:port> --token-file <PATH>`（仅跨机时在对端为本会话独立常驻一个）
 - `answer <askId> --file /tmp/<run>/replies/<askId>.md --then-wait <block> --timeout <1200|1800>`（跨机加 `--broker-url <url> --broker-token-file <file>`）
