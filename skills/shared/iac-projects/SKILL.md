@@ -35,7 +35,7 @@ IaC repo 都在 GitHub org `mouriya-devops`，本地 checkout 都在 `/Users/mou
 ### nekoringo-iac
 
 - 本地 `/Users/mouriya/Ext/code/devops/nekoringo-iac`；GitHub `mouriya-devops/nekoringo-iac`。
-- Nekoringo 专用主机与它的 Komodo Core（`apps/komodo`），不属 homelab 或 vctcn。
+- Nekoringo 专用主机 nekoringo1 的 NetBird 入网，只有一个 root `host/`，不属 homelab 或 vctcn；该主机不运行 Komodo。入口 `README.md`，之后 `.claude/skills/`（IaC 变更任务入口是 `iac-deploy`）。
 
 ### oracle-iac：Oracle Cloud tenancy
 

@@ -19,13 +19,12 @@ Current entries:
 |---|---|---|---|
 | `homelab` | `mouriya-devops/homelab-tf` | `kv/mouriya-devops/homelab-tf/ops` | `komodo_api_key` / `komodo_api_secret` |
 | `trading` | `mouriya-devops/homelab-tf` | `kv/mouriya-devops/homelab-tf/ops` | `komodo_trading_api_key` / `komodo_trading_api_secret` |
-| `nekoringo` | `mouriya-devops/nekoringo-iac` (`apps/komodo`) | `kv/mouriya-devops/nekoringo-iac/ops` | `komodo_api_key` / `komodo_api_secret` |
 | `soroic` | `Pepgent/iac` | `kv/Pepgent/iac/ops` | `komodo_api_key` / `komodo_api_secret` |
 | `cachyos` | `mouriya-s-lab/build-edge` (`cachyos/komodo`) | `kv/mouriya-s-lab/build-edge/ops` | `komodo_api_key` / `komodo_api_secret` |
 
 Register only a Core that actually exists, from the deployment that owns it, and put its API key in that deployment's OpenBao `ops` path; the workstation reads it with its default `bao-exec` identity. Do not write a key or secret into the inventory file. Keep the directory private (mode `0700`, files `0600`), outside repositories and skill directories. Installing or updating the skill does not populate this inventory.
 
-Known routing: `homelab` is homelab-app1 / VM 110; `trading` is trading-agent / VM 130; `nekoringo` is an independent Core at `http://218.33.108.254:9120`; `cachyos` runs Komodo 2.2.0, older than the local CLI, so use REST (`api.md`) there. Check each endpoint with a real read (`km -p <name> ls servers`) before relying on it.
+Known routing: `homelab` is homelab-app1 / VM 110; `trading` is trading-agent / VM 130; `cachyos` runs Komodo 2.2.0, older than the local CLI, so use REST (`api.md`) there. Check each endpoint with a real read (`km -p <name> ls servers`) before relying on it.
 
 ## List and select
 
@@ -49,7 +48,7 @@ command -v km    # must print ~/.local/bin/km
 
 ## Add, change or remove a connection
 
-1. Identify the deployment that owns the Core and its OpenBao `ops` path. The `iac-projects` skill covers homelab-tf and pve-vctcn; the Nekoringo Core belongs to `nekoringo-iac/apps/komodo`; for any other Core verify its deployment repository first. If the Core does not exist yet, route provisioning there rather than registering an imagined endpoint.
+1. Identify the deployment that owns the Core and its OpenBao `ops` path. The `iac-projects` skill covers homelab-tf and pve-vctcn; for any other Core verify its deployment repository first. If the Core does not exist yet, route provisioning there rather than registering an imagined endpoint.
 2. Write the Core's API key and secret into that path (value on stdin, e.g. `bao kv patch <path> -` with a JSON object), with a write-capable identity.
 3. Write `<name>.toml` with `host`, `bao_path`, `key_field`, `secret_field`. Remove an endpoint only when its retirement is established; check consumers before removing their connection.
 4. Make a read-only connection check against the intended Core:
