@@ -1,11 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import type { Subprocess } from "bun";
 import {
   chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
@@ -25,6 +28,8 @@ type InspectStep = {
 type MockTernConfig = {
   readonly inspect_steps?: readonly InspectStep[];
   readonly new_session_response?: unknown;
+  readonly new_session_exit_code?: number;
+  readonly probe_url?: string;
   readonly process_response?: unknown;
   readonly capture_response?: unknown;
 };
@@ -43,6 +48,7 @@ type Harness = {
   readonly setTernConfig: (config: MockTernConfig) => void;
   readonly ternCalls: () => string[][];
   readonly raftCalls: () => string[][];
+  readonly probeCalls: () => unknown[];
   readonly resetLogs: () => void;
 };
 
@@ -82,7 +88,23 @@ const FAKE_TERN_PY = [
   "        sys.exit(code)",
   "    sys.stdout.write(json.dumps(step.get('response', {'panes': []})) + '\\n')",
   "    sys.exit(0)",
+  "if cmd in ('close', 'kill') and cfg.get('probe_url'):",
+  "    import urllib.error, urllib.request",
+  "    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))",
+  "    try:",
+  "        with opener.open(cfg['probe_url'] + '/v1/health', timeout=5) as r:",
+  "            broker_status = r.status",
+  "    except urllib.error.HTTPError as e:",
+  "        broker_status = e.code",
+  "    except Exception:",
+  "        broker_status = None",
+  "    with open(os.environ['MOCK_TERN_PROBE_LOG'], 'a', encoding='utf-8') as f:",
+  "        f.write(json.dumps({'cmd': cmd, 'broker_status': broker_status}) + '\\n')",
   "if cmd == 'new':",
+  "    code = int(cfg.get('new_session_exit_code', 0))",
+  "    if code != 0:",
+  "        sys.stderr.write('mock new session failure\\n')",
+  "        sys.exit(code)",
   "    sys.stdout.write(json.dumps(cfg.get('new_session_response', {'block': '42', 'session': 'sess-42'})) + '\\n')",
   "    sys.exit(0)",
   "if cmd == 'process':",
@@ -207,6 +229,7 @@ const createHarness = (): Harness => {
   const ternLogPath = join(dir, "tern-calls.jsonl");
   const ternCounterPath = join(dir, "tern-counter.txt");
   const raftLogPath = join(dir, "raft-calls.jsonl");
+  const probeLogPath = join(dir, "tern-probes.jsonl");
 
   const setTernConfig = (config: MockTernConfig): void => {
     writeFileSync(configPath, JSON.stringify(config));
@@ -224,6 +247,7 @@ const createHarness = (): Harness => {
     MOCK_TERN_LOG: ternLogPath,
     MOCK_TERN_COUNTER: ternCounterPath,
     MOCK_RAFT_LOG: raftLogPath,
+    MOCK_TERN_PROBE_LOG: probeLogPath,
   };
 
   const readCalls = (logFile: string): string[][] => {
@@ -236,6 +260,7 @@ const createHarness = (): Harness => {
   const resetLogs = (): void => {
     rmSync(ternLogPath, { force: true });
     rmSync(raftLogPath, { force: true });
+    rmSync(probeLogPath, { force: true });
   };
 
   return {
@@ -246,11 +271,26 @@ const createHarness = (): Harness => {
     setTernConfig,
     ternCalls: () => readCalls(ternLogPath),
     raftCalls: () => readCalls(raftLogPath),
+    probeCalls: () => readCalls(probeLogPath),
     resetLogs,
   };
 };
 
+const brokerPids: number[] = [];
+
+const pidAlive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 afterEach(() => {
+  for (const pid of brokerPids.splice(0)) {
+    if (pidAlive(pid)) process.kill(pid, "SIGKILL");
+  }
   for (const dir of scratchDirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -603,7 +643,19 @@ describe("tern-omp", () => {
     });
 
     const res = runCmd(
-      [TERN_OMP_SCRIPT, "start", "--name", "dev-worker", "--cwd", cwd, "--prompt-file", promptFile, "--state-dir", h.stateDir],
+      [
+        TERN_OMP_SCRIPT,
+        "start",
+        "--name",
+        "dev-worker",
+        "--cwd",
+        cwd,
+        "--prompt-file",
+        promptFile,
+        "--no-broker",
+        "--state-dir",
+        h.stateDir,
+      ],
       h.env,
     );
     expect(res.code).toBe(0);
@@ -611,6 +663,7 @@ describe("tern-omp", () => {
     expect(out.ok).toBe(true);
     expect(out.block).toBe("77");
     expect(out.session_id).toBe("sess-77");
+    expect(out.broker_url).toBeUndefined();
 
     const stateFile = join(h.stateDir, "77.json");
     expect(existsSync(stateFile)).toBe(true);
@@ -618,6 +671,8 @@ describe("tern-omp", () => {
     expect(state.block).toBe("77");
     expect(state.session_id).toBe("sess-77");
     expect(state.baseline_users).toBe(0);
+    expect(state.broker).toBeUndefined();
+    expect(readdirSync(h.stateDir)).toEqual(["77.json"]);
 
     expect(h.ternCalls()[0]).toEqual([
       "new",
@@ -1848,4 +1903,542 @@ describe("tern-omp", () => {
     expect(noAskRes.code).toBe(1);
     expect(String(parseJson(noAskRes.stderr).error)).toContain("no open ask");
   });
+});
+
+const runAsync = async (cmd: readonly string[], env: Record<string, string>): Promise<RunResult> => {
+  const proc = Bun.spawn([...cmd], { env, stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  return { code, stdout, stderr };
+};
+
+const waitFor = async (predicate: () => boolean, timeoutMs = 5000): Promise<void> => {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error("condition not met in time");
+    await Bun.sleep(25);
+  }
+};
+
+type Broker = {
+  readonly url: string;
+  readonly stateFile: string;
+  readonly proc: Subprocess;
+};
+
+const spawnBroker = async (
+  h: Harness,
+  extra: readonly string[] = [],
+  env: Record<string, string> = {},
+): Promise<Broker> => {
+  const stateFile = join(h.dir, `broker-${Math.random().toString(16).slice(2)}.json`);
+  const proc = Bun.spawn(
+    [TERN_OMP_SCRIPT, "broker", "--listen", "127.0.0.1:0", "--state-file", stateFile, "--keepalive", "0.1", ...extra],
+    { env: { ...h.env, ...env }, stdout: "ignore", stderr: "ignore" },
+  );
+  brokerPids.push(proc.pid);
+  await waitFor(() => existsSync(stateFile));
+  return { url: String(parseJson(readFileSync(stateFile, "utf8")).url), stateFile, proc };
+};
+
+type FetchInit = { readonly method?: string; readonly body?: string; readonly headers?: Record<string, string> };
+
+const brokerFetch = (url: string, path: string, init: FetchInit = {}, token?: string): Promise<Response> =>
+  fetch(`${url}${path}`, {
+    method: init.method ?? "GET",
+    body: init.body,
+    headers: { ...(init.headers ?? {}), ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+  });
+
+const brokerJson = async (
+  url: string,
+  path: string,
+  init: FetchInit = {},
+  token?: string,
+): Promise<{ status: number; body: Record<string, unknown> }> => {
+  const res = await brokerFetch(url, path, init, token);
+  return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+};
+
+const postJson = (url: string, path: string, payload: unknown, token?: string) =>
+  brokerJson(url, path, { method: "POST", body: JSON.stringify(payload), headers: { "Content-Type": "application/json" } }, token);
+
+const openAsk = (url: string, ask: Record<string, unknown>, token?: string): Promise<Response> =>
+  brokerFetch(
+    url,
+    "/v1/asks",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        protocolVersion: 1,
+        sessionId: "omp-session-1",
+        cwd: "/work/repo",
+        objective: "ship the feature",
+        ...ask,
+      }),
+      headers: { "Content-Type": "application/json", Accept: "text/event-stream, application/json" },
+    },
+    token,
+  );
+
+const keepalives = (text: string): number => (text.match(/^: keepalive$/gm) ?? []).length;
+
+const sseReader = (res: Response) => {
+  const reader = (res.body as ReadableStream<Uint8Array>).getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  const pull = async (): Promise<boolean> => {
+    const { done, value } = await reader.read();
+    if (done) return false;
+    text += decoder.decode(value, { stream: true });
+    return true;
+  };
+  return {
+    until: async (predicate: (current: string) => boolean): Promise<string> => {
+      while (!predicate(text) && (await pull())) {}
+      return text;
+    },
+    rest: async (): Promise<string> => {
+      while (await pull()) {}
+      return text;
+    },
+  };
+};
+
+const lastSseEvent = (text: string): { event: string; data: unknown } => {
+  const frames = text.split("\n\n").filter((frame) => frame.startsWith("event: "));
+  const [eventLine, dataLine] = frames[frames.length - 1].split("\n");
+  return { event: eventLine.slice("event: ".length), data: JSON.parse(dataLine.slice("data: ".length)) };
+};
+
+const startWithBroker = (h: Harness, block: string, extra: readonly string[] = []): Record<string, unknown> => {
+  const cwd = join(h.dir, "work");
+  mkdirSync(cwd, { recursive: true });
+  h.setTernConfig({ new_session_response: { block, session: `sess-${block}` } });
+  const res = runCmd(
+    [TERN_OMP_SCRIPT, "start", "--name", `worker-${block}`, "--cwd", cwd, "--idle", "--state-dir", h.stateDir, ...extra],
+    h.env,
+  );
+  expect(res.code).toBe(0);
+  const out = parseJson(res.stdout);
+  if (typeof out.broker_pid === "number") brokerPids.push(out.broker_pid);
+  return out;
+};
+
+describe("tern-omp broker", () => {
+  test("serves HTTP v1 health, SSE keepalive, idempotent multi-ask queue, answer, GET and DELETE, then shuts down", async () => {
+    const h = createHarness();
+    const broker = await spawnBroker(h);
+    expect(statSync(broker.stateFile).mode & 0o777).toBe(0o600);
+    expect(await brokerJson(broker.url, "/v1/health")).toEqual({
+      status: 200,
+      body: { ok: true, protocolVersion: 1, broker: "tern-omp" },
+    });
+
+    const streamA = await openAsk(broker.url, { askId: "ask-a", prompt: "Which database?" });
+    expect(streamA.status).toBe(200);
+    expect(streamA.headers.get("content-type")).toBe("text/event-stream");
+    const readerA = sseReader(streamA);
+    const textB = (await openAsk(broker.url, { askId: "ask-b", prompt: "Which region?" })).text();
+    const readerADup = sseReader(await openAsk(broker.url, { askId: "ask-a", prompt: "Which database?" }));
+    await readerA.until((text) => keepalives(text) >= 2);
+    await readerADup.until((text) => keepalives(text) >= 2);
+
+    const pending = await brokerJson(broker.url, "/v1/pending");
+    expect((pending.body.pending as { askId: string; status: string }[]).map((ask) => [ask.askId, ask.status])).toEqual([
+      ["ask-a", "pending"],
+      ["ask-b", "pending"],
+    ]);
+
+    expect(await postJson(broker.url, "/v1/asks/ask-a/answer", { answer: "Use Postgres" })).toEqual({
+      status: 200,
+      body: { ok: true, askId: "ask-a", status: "answered" },
+    });
+    for (const text of await Promise.all([readerA.rest(), readerADup.rest()])) {
+      expect(keepalives(text)).toBeGreaterThanOrEqual(2);
+      expect(lastSseEvent(text)).toEqual({ event: "answer", data: { answer: "Use Postgres" } });
+    }
+    expect((await postJson(broker.url, "/v1/asks/ask-a/answer", { answer: "again" })).status).toBe(409);
+    expect((await postJson(broker.url, "/v1/asks/ask-zzz/answer", { answer: "x" })).status).toBe(404);
+    const askA = await brokerJson(broker.url, "/v1/asks/ask-a");
+    expect([askA.status, askA.body.status, askA.body.answer]).toEqual([200, "answered", "Use Postgres"]);
+    expect((await brokerJson(broker.url, "/v1/asks/ask-zzz")).status).toBe(404);
+
+    expect(await brokerJson(broker.url, "/v1/asks/ask-b", { method: "DELETE" })).toEqual({
+      status: 200,
+      body: { ok: true, askId: "ask-b", status: "cancelled" },
+    });
+    expect(lastSseEvent(await textB)).toEqual({ event: "cancelled", data: { reason: "cancelled by client" } });
+    expect((await brokerJson(broker.url, "/v1/asks/ask-b", { method: "DELETE" })).body.status).toBe("cancelled");
+    expect((await brokerJson(broker.url, "/v1/asks/ask-zzz", { method: "DELETE" })).body).toEqual({
+      ok: true,
+      askId: "ask-zzz",
+      status: "unknown",
+    });
+    expect((await brokerJson(broker.url, "/v1/pending")).body.pending).toEqual([]);
+
+    const replayA = await (await openAsk(broker.url, { askId: "ask-a", prompt: "Which database?" })).text();
+    expect(keepalives(replayA)).toBe(0);
+    expect(lastSseEvent(replayA)).toEqual({ event: "answer", data: { answer: "Use Postgres" } });
+    const replayB = await (await openAsk(broker.url, { askId: "ask-b", prompt: "Which region?" })).text();
+    expect(lastSseEvent(replayB).event).toBe("cancelled");
+    expect((await brokerJson(broker.url, "/v1/pending")).body.pending).toEqual([]);
+
+    expect((await postJson(broker.url, "/v1/asks", { protocolVersion: 2, askId: "x", prompt: "p" })).status).toBe(400);
+
+    expect((await postJson(broker.url, "/v1/shutdown", {})).status).toBe(200);
+    expect(await broker.proc.exited).toBe(0);
+    expect(existsSync(broker.stateFile)).toBe(false);
+  }, 20000);
+
+  test("enforces the bearer token on every endpoint and refuses a non-loopback listen without a token", async () => {
+    const h = createHarness();
+    const broker = await spawnBroker(h, ["--token-env", "TERN_OMP_TEST_TOKEN"], { TERN_OMP_TEST_TOKEN: "s3cret-token" });
+    const endpoints: [string, string][] = [
+      ["/v1/health", "GET"],
+      ["/v1/pending", "GET"],
+      ["/v1/asks/any", "GET"],
+      ["/v1/asks/any", "DELETE"],
+      ["/v1/asks/any/answer", "POST"],
+      ["/v1/shutdown", "POST"],
+    ];
+    for (const [path, method] of endpoints) {
+      expect((await brokerJson(broker.url, path, { method })).status).toBe(401);
+      expect((await brokerJson(broker.url, path, { method }, "wrong-token")).status).toBe(401);
+    }
+    expect((await openAsk(broker.url, { askId: "ask-auth", prompt: "p" })).status).toBe(401);
+    expect((await brokerJson(broker.url, "/v1/health", {}, "s3cret-token")).status).toBe(200);
+    expect((await brokerJson(broker.url, "/v1/pending", {}, "s3cret-token")).body.pending).toEqual([]);
+
+    const open = runCmd([TERN_OMP_SCRIPT, "broker", "--listen", "0.0.0.0:0"], h.env);
+    expect(open.code).toBe(2);
+    expect(String(parseJson(open.stderr).error)).toContain("refusing to listen on non-loopback address 0.0.0.0");
+    const unset = runCmd([TERN_OMP_SCRIPT, "broker", "--listen", "127.0.0.1:0", "--token-env", "TERN_OMP_UNSET_TOKEN"], h.env);
+    expect(unset.code).toBe(2);
+    expect(String(parseJson(unset.stderr).error)).toContain("TERN_OMP_UNSET_TOKEN is unset or empty");
+  }, 20000);
+
+  test("start runs omp against a dedicated 0600-token broker via env injection, and stop closes omp before shutting the broker", async () => {
+    const h = createHarness();
+    const cwd = join(h.dir, "work");
+    mkdirSync(cwd, { recursive: true });
+    const promptFile = join(h.dir, "prompt.md");
+    writeFileSync(promptFile, "ship it");
+    h.setTernConfig({ new_session_response: { block: "120", session: "sess-120" } });
+
+    const res = runCmd(
+      [TERN_OMP_SCRIPT, "start", "--name", "afk worker", "--cwd", cwd, "--prompt-file", promptFile, "--state-dir", h.stateDir],
+      h.env,
+    );
+    expect(res.code).toBe(0);
+    const out = parseJson(res.stdout);
+    const pid = out.broker_pid as number;
+    brokerPids.push(pid);
+    const url = String(out.broker_url);
+    const tokenFile = String(out.broker_token_file);
+    expect(out.broker_owned).toBe(true);
+    expect(url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+    expect(pidAlive(pid)).toBe(true);
+    expect(tokenFile.startsWith(join(h.stateDir, "afk-worker-"))).toBe(true);
+    expect(statSync(tokenFile).mode & 0o777).toBe(0o600);
+    const token = readFileSync(tokenFile, "utf8").trim();
+    expect(token.length).toBeGreaterThanOrEqual(32);
+
+    const stateFile = join(h.stateDir, "120.json");
+    expect(statSync(stateFile).mode & 0o777).toBe(0o600);
+    expect(parseJson(readFileSync(stateFile, "utf8")).broker).toMatchObject({ url, owned: true, pid, token_file: tokenFile });
+
+    expect(h.ternCalls()[0]).toEqual([
+      "new",
+      "session",
+      "afk worker",
+      "--cwd",
+      resolve(cwd),
+      "--keep-open",
+      "--json",
+      "--",
+      "env",
+      `OMP_AFK_SOLVER_TOKEN_FILE=${tokenFile}`,
+      "omp",
+      "--no-title",
+      "--afk-solver",
+      url,
+      `@${resolve(promptFile)}`,
+    ]);
+    expect(JSON.stringify(h.ternCalls())).not.toContain(token);
+    const brokerCommand = runCmd(["ps", "-o", "command=", "-p", String(pid)], h.env).stdout;
+    expect(brokerCommand).toContain(`--token-file ${tokenFile}`);
+    expect(brokerCommand).not.toContain(token);
+
+    expect((await brokerFetch(url, "/v1/health")).status).toBe(401);
+    expect((await brokerJson(url, "/v1/health", {}, token)).status).toBe(200);
+
+    const sfile = join(h.dir, "done.jsonl");
+    writeFileSync(sfile, jsonl(userMsg("ship it"), assistantMsg("stop", "shipped")));
+    h.setTernConfig({
+      inspect_steps: [{ response: { panes: [{ pane: "120", working: false, quiet_ms: 3000, omp_session_file: sfile }] } }],
+      probe_url: url,
+    });
+    h.resetLogs();
+    const stopRes = runCmd([TERN_OMP_SCRIPT, "stop", "120", "--state-dir", h.stateDir], h.env);
+    expect(stopRes.code).toBe(0);
+    const stopOut = parseJson(stopRes.stdout);
+    expect(stopOut.action).toBe("close");
+    expect(stopOut.broker).toEqual({ action: "shutdown", url, pid, alive: false, files_removed: true });
+    expect(h.probeCalls()).toEqual([{ cmd: "close", broker_status: 401 }]);
+    expect(pidAlive(pid)).toBe(false);
+    expect(readdirSync(h.stateDir)).toEqual([]);
+  }, 20000);
+
+  test("start terminates the broker and removes its token file when tern new session fails", () => {
+    const h = createHarness();
+    const cwd = join(h.dir, "work");
+    mkdirSync(cwd, { recursive: true });
+    h.setTernConfig({ new_session_exit_code: 3 });
+    const res = runCmd(
+      [TERN_OMP_SCRIPT, "start", "--name", "doomed", "--cwd", cwd, "--idle", "--state-dir", h.stateDir],
+      h.env,
+    );
+    expect(res.code).toBe(1);
+    const err = parseJson(res.stderr);
+    expect(String(err.error)).toContain("failed to start session: mock new session failure");
+    const cleanup = err.broker_cleanup as { pid: number; files_removed: boolean };
+    brokerPids.push(cleanup.pid);
+    expect(cleanup.files_removed).toBe(true);
+    expect(pidAlive(cleanup.pid)).toBe(false);
+    expect(readdirSync(h.stateDir)).toEqual([]);
+  }, 20000);
+
+  test("start --broker-url attaches an external broker that stop leaves running, and refuses an unhealthy one", async () => {
+    const h = createHarness();
+    const tokenFile = join(h.dir, "shared.token");
+    writeFileSync(tokenFile, "shared-broker-token\n");
+    const broker = await spawnBroker(h, ["--token-file", tokenFile]);
+
+    const out = startWithBroker(h, "130", ["--broker-url", broker.url, "--broker-token-file", tokenFile]);
+    expect(out).toMatchObject({ broker_url: broker.url, broker_pid: null, broker_owned: false, broker_token_file: tokenFile });
+    expect(h.ternCalls()[0].slice(7)).toEqual([
+      "--",
+      "env",
+      `OMP_AFK_SOLVER_TOKEN_FILE=${tokenFile}`,
+      "omp",
+      "--no-title",
+      "--afk-solver",
+      broker.url,
+    ]);
+
+    h.setTernConfig({ inspect_steps: [{ response: { panes: [] } }] });
+    const stopRes = runCmd([TERN_OMP_SCRIPT, "stop", "130", "--state-dir", h.stateDir], h.env);
+    expect(stopRes.code).toBe(0);
+    expect(parseJson(stopRes.stdout)).toMatchObject({
+      action: "already_gone",
+      broker: { action: "detached", url: broker.url },
+    });
+    expect((await brokerJson(broker.url, "/v1/health", {}, "shared-broker-token")).status).toBe(200);
+
+    h.resetLogs();
+    const bad = runCmd(
+      [TERN_OMP_SCRIPT, "start", "--name", "w", "--cwd", join(h.dir, "work"), "--idle", "--broker-url", "http://127.0.0.1:9", "--state-dir", h.stateDir],
+      h.env,
+    );
+    expect(bad.code).toBe(1);
+    expect(String(parseJson(bad.stderr).error)).toContain("failed GET /v1/health");
+    expect(h.ternCalls()).toEqual([]);
+  }, 20000);
+
+  test("wait wakes on broker asks instead of JSONL blocked_ask, and answer --file --then-wait chains through the queue to done", async () => {
+    const h = createHarness();
+    const out = startWithBroker(h, "121");
+    const url = String(out.broker_url);
+    const tokenFile = String(out.broker_token_file);
+    const token = readFileSync(tokenFile, "utf8").trim();
+    const sfile = join(h.dir, "afk.jsonl");
+    writeFileSync(
+      sfile,
+      jsonl(
+        userMsg("ship it"),
+        assistantToolUse([
+          {
+            id: "tc-ask-1",
+            name: "ask",
+            arguments: { questions: [{ id: "db", question: "Which DB?", options: [{ label: "A" }, { label: "B" }] }] },
+          },
+        ]),
+      ),
+    );
+    h.setTernConfig({
+      inspect_steps: [{ response: { panes: [{ pane: "121", working: true, quiet_ms: 9000, omp_session_file: sfile }] } }],
+    });
+    const waitCmd = (...extra: string[]) => [TERN_OMP_SCRIPT, "wait", "121", "--state-dir", h.stateDir, ...extra];
+    const answerCmd = (askId: string, ...extra: string[]) => [TERN_OMP_SCRIPT, "answer", askId, "--state-dir", h.stateDir, ...extra];
+
+    const quiet = await runAsync(waitCmd("--interval", "0.1", "--timeout", "0.6"), h.env);
+    expect(quiet.code).toBe(124);
+    const quietOut = parseJson(quiet.stdout);
+    expect(quietOut).toMatchObject({ status: "timeout", blocked_ask: false, broker_url: url, broker_alive: true });
+    expect(quietOut.pending_asks).toBeUndefined();
+
+    h.resetLogs();
+    const waiting = runAsync(waitCmd("--interval", "5", "--timeout", "30"), h.env);
+    await waitFor(() => h.ternCalls().some((call) => call[0] === "inspect"));
+    const prompt1 = "## Which database?\n\nEvidence from `db/schema.sql`:\n\n```sql\ncreate table t (id int);\n```";
+    const sse1 = (await openAsk(url, { askId: "ask-1", sessionId: "omp-sess-9", prompt: prompt1 }, token)).text();
+    const woke = await waiting;
+    expect(woke.code).toBe(0);
+    const wokeOut = parseJson(woke.stdout);
+    expect(wokeOut).toMatchObject({
+      ok: true,
+      status: "ask",
+      block: "121",
+      ask_id: "ask-1",
+      session_id: "omp-sess-9",
+      cwd: "/work/repo",
+      objective: "ship the feature",
+      prompt: prompt1,
+      pending_count: 1,
+      blocked_ask: false,
+      broker_alive: true,
+    });
+    expect(wokeOut.elapsed_sec as number).toBeLessThan(3);
+
+    const sse2 = (await openAsk(url, { askId: "ask-2", prompt: "Which region?" }, token)).text();
+    const queued = await brokerJson(url, "/v1/pending", {}, token);
+    expect((queued.body.pending as { askId: string }[]).map((ask) => ask.askId)).toEqual(["ask-1", "ask-2"]);
+
+    const replyFile = join(h.dir, "reply-1.md");
+    const reply1 = "Use Postgres 16.\n\nKeep `create table t` as is.\n";
+    writeFileSync(replyFile, reply1);
+    const chained = await runAsync(
+      answerCmd("ask-1", "--file", replyFile, "--then-wait", "121", "--interval", "0.1", "--timeout", "10"),
+      h.env,
+    );
+    expect(chained.code).toBe(0);
+    expect(parseJson(chained.stdout)).toMatchObject({
+      status: "ask",
+      ask_id: "ask-2",
+      answered_ask_id: "ask-1",
+      pending_count: 1,
+    });
+    expect(lastSseEvent(await sse1)).toEqual({ event: "answer", data: { answer: reply1 } });
+
+    const blankFile = join(h.dir, "blank.md");
+    writeFileSync(blankFile, "  \n\n");
+    const failures: [string[], string][] = [
+      [answerCmd("ask-1", "--reply", "again", "--block", "121"), "HTTP 409"],
+      [answerCmd("ask-404", "--reply", "x", "--block", "121"), "HTTP 404"],
+      [answerCmd("ask-2", "--file", join(h.dir, "missing.md"), "--block", "121"), "cannot read reply file"],
+      [answerCmd("ask-2", "--file", blankFile, "--block", "121"), "reply is empty"],
+      [answerCmd("ask-2", "--file", replyFile, "--reply", "x"), "either --file or --reply"],
+      [answerCmd("ask-2", "--reply", "x", "--option", "1"), "TUI form flags"],
+      [answerCmd("121", "--then-wait", "121"), "require --file or --reply"],
+    ];
+    for (const [cmd, message] of failures) {
+      const res = runCmd(cmd, h.env);
+      expect(res.code).toBe(1);
+      expect(String(parseJson(res.stderr).error)).toContain(message);
+    }
+
+    writeFileSync(sfile, jsonl(userMsg("ship it"), assistantMsg("stop", "Shipped on Postgres 16 in eu-west-1")));
+    h.setTernConfig({
+      inspect_steps: [{ response: { panes: [{ pane: "121", working: false, quiet_ms: 2000, omp_session_file: sfile }] } }],
+    });
+    const finished = await runAsync(
+      answerCmd("ask-2", "--reply", "eu-west-1", "--then-wait", "121", "--interval", "0.05", "--timeout", "10"),
+      h.env,
+    );
+    expect(finished.code).toBe(0);
+    expect(parseJson(finished.stdout)).toMatchObject({
+      status: "done",
+      answered_ask_id: "ask-2",
+      last_assistant_text: "Shipped on Postgres 16 in eu-west-1",
+      broker_alive: true,
+    });
+    expect(lastSseEvent(await sse2)).toEqual({ event: "answer", data: { answer: "eu-west-1" } });
+
+    const sse3 = (await openAsk(url, { askId: "ask-3", prompt: "Tag the release?" }, token)).text();
+    const scanned = runCmd(answerCmd("ask-3", "--reply", "yes"), h.env);
+    expect(scanned.code).toBe(0);
+    expect(parseJson(scanned.stdout)).toEqual({ ok: true, mode: "broker", ask_id: "ask-3", status: "answered", broker_url: url });
+    expect(lastSseEvent(await sse3).data).toEqual({ answer: "yes" });
+
+    const sse4 = (await openAsk(url, { askId: "ask-4", prompt: "Publish notes?" }, token)).text();
+    const direct = runCmd(
+      [TERN_OMP_SCRIPT, "answer", "ask-4", "--reply", "no", "--broker-url", url, "--broker-token-file", tokenFile],
+      h.env,
+    );
+    expect(direct.code).toBe(0);
+    expect(lastSseEvent(await sse4).data).toEqual({ answer: "no" });
+
+    const sse5 = (await openAsk(url, { askId: "ask-5", prompt: "Merge now?" }, token)).text();
+    const statusOut = parseJson(runCmd([TERN_OMP_SCRIPT, "status", "121", "--state-dir", h.stateDir], h.env).stdout);
+    expect(statusOut).toMatchObject({ state: "ask", blocked_ask: false, pending_asks: [], broker_url: url, broker_alive: true });
+    expect(statusOut.broker_pending_asks).toEqual([
+      {
+        ask_id: "ask-5",
+        session_id: "omp-session-1",
+        cwd: "/work/repo",
+        objective: "ship the feature",
+        prompt: "Merge now?",
+        received_at: expect.any(String),
+      },
+    ]);
+    const readOut = parseJson(runCmd([TERN_OMP_SCRIPT, "read", "121", "--no-surface", "--state-dir", h.stateDir], h.env).stdout);
+    expect(readOut).toMatchObject({ blocked_ask: false, broker_alive: true });
+    expect((readOut.broker_pending_asks as { ask_id: string }[]).map((ask) => ask.ask_id)).toEqual(["ask-5"]);
+    await brokerJson(url, "/v1/asks/ask-5", { method: "DELETE" }, token);
+    expect(lastSseEvent(await sse5).event).toBe("cancelled");
+
+    const stopRes = runCmd([TERN_OMP_SCRIPT, "stop", "121", "--state-dir", h.stateDir], h.env);
+    expect(stopRes.code).toBe(0);
+    expect(parseJson(stopRes.stdout).broker).toMatchObject({ action: "shutdown", alive: false, files_removed: true });
+    expect(readdirSync(h.stateDir)).toEqual([]);
+  }, 30000);
+
+  test("status and wait expose broker_alive false and broker_down when the broker dies, and stop still cleans up", async () => {
+    const h = createHarness();
+    const out = startWithBroker(h, "122");
+    const pid = out.broker_pid as number;
+    process.kill(pid, "SIGKILL");
+    await waitFor(() => !pidAlive(pid));
+    const sfile = join(h.dir, "down.jsonl");
+    writeFileSync(
+      sfile,
+      jsonl(
+        userMsg("go"),
+        assistantToolUse([{ id: "tc-ask-9", name: "ask", arguments: { questions: [{ id: "q", question: "Proceed?" }] } }]),
+      ),
+    );
+    h.setTernConfig({
+      inspect_steps: [{ response: { panes: [{ pane: "122", working: true, quiet_ms: 9000, omp_session_file: sfile }] } }],
+      capture_response: { text: "ask in flight" },
+    });
+
+    const statusOut = parseJson(runCmd([TERN_OMP_SCRIPT, "status", "122", "--state-dir", h.stateDir], h.env).stdout);
+    expect(statusOut).toMatchObject({ state: "broker_down", broker_alive: false, blocked_ask: false, broker_pending_asks: [] });
+    expect(String(statusOut.broker_error)).toContain("broker unreachable");
+    expect((statusOut.pending_asks as { toolCallId: string }[]).map((ask) => ask.toolCallId)).toEqual(["tc-ask-9"]);
+
+    const down = await runAsync(
+      [TERN_OMP_SCRIPT, "wait", "122", "--interval", "0.05", "--timeout", "10", "--state-dir", h.stateDir],
+      h.env,
+    );
+    expect(down.code).toBe(2);
+    const downOut = parseJson(down.stdout);
+    expect(downOut).toMatchObject({
+      ok: false,
+      status: "broker_down",
+      broker_alive: false,
+      blocked_ask: false,
+      surface_tail: "ask in flight",
+    });
+    expect((downOut.pending_asks as unknown[]).length).toBe(1);
+
+    const stopRes = runCmd([TERN_OMP_SCRIPT, "stop", "122", "--force", "--state-dir", h.stateDir], h.env);
+    expect(stopRes.code).toBe(0);
+    expect(parseJson(stopRes.stdout).broker).toMatchObject({ action: "already_gone", alive: false, files_removed: true });
+    expect(readdirSync(h.stateDir)).toEqual([]);
+  }, 20000);
 });
