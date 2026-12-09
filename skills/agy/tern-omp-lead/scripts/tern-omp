@@ -379,6 +379,72 @@ def pty_public_entry(term):
     return entry
 
 
+def clear_pty_monitor(pty_terminals, pending_jobs, job_id=None, terminal_url=None):
+    matched_ids = set()
+    if job_id is not None:
+        matched_ids.add(str(job_id))
+    if terminal_url is not None:
+        turl_str = str(terminal_url)
+        for jid, info in list(pty_terminals.items()):
+            if info.get("terminal_url") == turl_str:
+                matched_ids.add(jid)
+    dropped_pending = False
+    for jid in matched_ids:
+        pty_key = f"pty:{jid}"
+        was_pending = pty_key in pending_jobs
+        if jid in pty_terminals:
+            pty_terminals[jid]["monitored"] = False
+            sync_pty_pending(pty_terminals, pending_jobs, jid)
+        else:
+            pending_jobs.pop(pty_key, None)
+        if was_pending and pty_key not in pending_jobs:
+            dropped_pending = True
+    return dropped_pending
+
+
+def content_has_monitor_ended_for_job(content_text, job_id, total_notices):
+    if not isinstance(content_text, str) or "limit reached, monitor ended" not in content_text:
+        return False
+    if total_notices == 1 or not job_id:
+        return True
+    marker = f"job_id={job_id}"
+    idx = content_text.find(marker)
+    if idx < 0:
+        return False
+    next_idx = content_text.find("\n- job_id=", idx + len(marker))
+    section = content_text[idx:] if next_idx < 0 else content_text[idx:next_idx]
+    return "limit reached, monitor ended" in section
+
+
+def notice_ended_monitor(notice, content_text, total_notices):
+    n_kind = notice.get("kind")
+    if n_kind == "monitor_judge_failed":
+        return True
+    if n_kind in ("monitor_match", "monitor_judge_match"):
+        body = notice.get("body")
+        if isinstance(body, dict):
+            mon = body.get("monitor")
+            if isinstance(mon, dict):
+                returns = mon.get("returns")
+                max_returns = mon.get("maxReturns")
+                if max_returns is None:
+                    max_returns = mon.get("max_returns")
+                if (
+                    isinstance(returns, int)
+                    and not isinstance(returns, bool)
+                    and isinstance(max_returns, int)
+                    and not isinstance(max_returns, bool)
+                    and max_returns > 0
+                ):
+                    return returns + 1 >= max_returns
+        reason = notice.get("reason")
+        if isinstance(reason, str) and "limit reached, monitor ended" in reason:
+            return True
+        if content_has_monitor_ended_for_job(content_text, notice.get("job_id"), total_notices):
+            return True
+    return False
+
+
 def sync_pty_pending(pty_terminals, pending_jobs, job_id):
     jid_str = str(job_id)
     term = pty_terminals.get(jid_str)
@@ -566,15 +632,17 @@ def parse_session_jsonl(session_file, max_chars=None):
                         notices = details.get("notices")
                         if isinstance(notices, list):
                             woke_from_pending = False
+                            content_text = extract_text_from_content(entry.get("content"))
+                            total_notices = len(notices)
                             for notice in notices:
                                 if not isinstance(notice, dict):
                                     continue
                                 n_kind = notice.get("kind")
                                 n_jid = notice.get("job_id")
                                 n_turl = notice.get("terminal_url")
-                                if n_kind in DONE_TERMINAL_NOTICE_KINDS and (
-                                    n_jid is not None or n_turl is not None
-                                ):
+                                if n_jid is None and n_turl is None:
+                                    continue
+                                if n_kind in DONE_TERMINAL_NOTICE_KINDS:
                                     had_pending = drop_pty_terminal(
                                         pty_terminals,
                                         pending_jobs,
@@ -582,6 +650,15 @@ def parse_session_jsonl(session_file, max_chars=None):
                                         terminal_url=n_turl,
                                     )
                                     if had_pending and n_kind in WAKING_TERMINAL_NOTICE_KINDS:
+                                        woke_from_pending = True
+                                elif notice_ended_monitor(notice, content_text, total_notices):
+                                    had_pending = clear_pty_monitor(
+                                        pty_terminals,
+                                        pending_jobs,
+                                        job_id=n_jid,
+                                        terminal_url=n_turl,
+                                    )
+                                    if had_pending:
                                         woke_from_pending = True
                             if woke_from_pending:
                                 last_role = "terminal_notice"
@@ -788,14 +865,13 @@ def parse_session_jsonl(session_file, max_chars=None):
                                         if not existing.get("summary") and tc_id is not None:
                                             existing["summary"] = tool_call_summaries.get(str(tc_id))
                                     sync_pty_pending(pty_terminals, pending_jobs, m_jid)
-                                elif m_status == "cancelled":
-                                    if m_jid in pty_terminals:
-                                        pty_terminals[m_jid]["monitored"] = False
-                                        sync_pty_pending(pty_terminals, pending_jobs, m_jid)
-                                    else:
-                                        pending_jobs.pop(f"pty:{m_jid}", None)
+                                elif m_status == "cancelled" or (
+                                    m_status == "error" and details.get("code") == "monitor_cancelled"
+                                ):
+                                    clear_pty_monitor(pty_terminals, pending_jobs, job_id=m_jid)
                                 elif m_status == "error" and details.get("code") in (
                                     "unknown_job",
+                                    "job_not_running",
                                     "not_running",
                                     "exited",
                                 ):
@@ -1578,6 +1654,24 @@ def raise_on_signal(signum, frame):
     raise SystemExit(128 + signum)
 
 
+def omp_supports_afk_solver():
+    try:
+        proc = subprocess.run(
+            ["omp", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+    if "--afk-solver" in combined:
+        return True
+    if proc.returncode == 0 and combined.strip():
+        return False
+    return True
+
+
 def cmd_start(args):
     abs_cwd = os.path.abspath(args.cwd)
     if not os.path.isdir(abs_cwd):
@@ -1604,7 +1698,14 @@ def cmd_start(args):
 
     broker = None
     broker_proc = None
+    broker_fallback_reason = None
+    use_owned_broker = False
     if not args.broker_url and not args.no_broker:
+        if omp_supports_afk_solver():
+            use_owned_broker = True
+        else:
+            broker_fallback_reason = "omp_missing_afk_solver"
+    if use_owned_broker:
         for signum in (signal.SIGTERM, signal.SIGHUP):
             signal.signal(signum, raise_on_signal)
     try:
@@ -1612,18 +1713,34 @@ def cmd_start(args):
             broker, err = attach_external_broker(args.broker_url, args.broker_token_file)
             if err:
                 fail_json(err)
-        elif not args.no_broker:
+        elif use_owned_broker:
             broker, broker_proc, err = spawn_owned_broker(args.state_dir, args.name)
             if err:
                 fail_json(f"failed to start broker: {err}")
-        launch_session(args, abs_cwd, abs_prompt, extra_omp_args, broker, broker_proc)
+        launch_session(
+            args,
+            abs_cwd,
+            abs_prompt,
+            extra_omp_args,
+            broker,
+            broker_proc,
+            broker_fallback_reason=broker_fallback_reason,
+        )
     except BaseException:
         if broker_proc is not None:
             abort_spawned_broker(broker_proc, broker)
         raise
 
 
-def launch_session(args, abs_cwd, abs_prompt, extra_omp_args, broker, broker_proc):
+def launch_session(
+    args,
+    abs_cwd,
+    abs_prompt,
+    extra_omp_args,
+    broker,
+    broker_proc,
+    broker_fallback_reason=None,
+):
     def abort(message, extra=None):
         payload = dict(extra or {})
         if broker_proc is not None:
@@ -1705,6 +1822,8 @@ def launch_session(args, abs_cwd, abs_prompt, extra_omp_args, broker, broker_pro
         payload["broker_pid"] = broker.get("pid")
         payload["broker_owned"] = broker["owned"]
         payload["broker_token_file"] = broker.get("token_file")
+    elif broker_fallback_reason is not None:
+        payload["broker_fallback_reason"] = broker_fallback_reason
     emit_json(payload)
 
 

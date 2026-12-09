@@ -127,6 +127,15 @@ const FAKE_RAFT_PY = [
   "sys.stdout.write(json.dumps({'ok': True}) + '\\n')",
 ].join("\n") + "\n";
 
+const FAKE_OMP_PY = [
+  "#!/usr/bin/env python3",
+  "import os, sys",
+  "if '--help' in sys.argv[1:]:",
+  "    sys.stdout.write(os.environ.get('MOCK_OMP_HELP', 'USAGE\\n  $ omp [COMMAND]\\nFLAGS\\n      --no-title\\n      --afk-solver=<url>\\n'))",
+  "    sys.exit(0)",
+  "sys.exit(0)",
+].join("\n") + "\n";
+
 const jsonl = (...entries: unknown[]): string =>
   entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n";
 
@@ -222,10 +231,13 @@ const createHarness = (): Harness => {
 
   const ternBin = join(binDir, "tern");
   const raftBin = join(binDir, "raft");
+  const ompBin = join(binDir, "omp");
   writeFileSync(ternBin, FAKE_TERN_PY);
   writeFileSync(raftBin, FAKE_RAFT_PY);
+  writeFileSync(ompBin, FAKE_OMP_PY);
   chmodSync(ternBin, 0o755);
   chmodSync(raftBin, 0o755);
+  chmodSync(ompBin, 0o755);
 
   const configPath = join(dir, "tern-config.json");
   const ternLogPath = join(dir, "tern-calls.jsonl");
@@ -1653,6 +1665,232 @@ describe("tern-omp", () => {
     expect(afterStop.pending_jobs).toEqual([]);
   });
 
+  test("monitor limit-reached notice and job_not_running toolResult clear pending_jobs so wait completes and stop succeeds without --force", () => {
+    const h = createHarness();
+    const sfile = join(h.dir, "pty-monitor-limit.jsonl");
+    const startedTs = "2026-12-09T17:00:29.068Z";
+    const startBashEvents = [
+      userMsg("run edge-probe e2e"),
+      assistantToolUse([
+        {
+          id: "tc-ev-bash",
+          name: "bash",
+          arguments: { i: "Running edge-probe e2e", title: "edge-probe e2e", command: "ghc ev run ..." },
+        },
+      ]),
+      {
+        type: "message",
+        timestamp: startedTs,
+        message: {
+          role: "toolResult",
+          toolCallId: "tc-ev-bash",
+          toolName: "bash",
+          details: {
+            operation: "bash",
+            status: "running",
+            running: true,
+            job_id: "ghc-ev",
+            terminal_url: "term://ghc-ev-3245fe97-37ed-47e9-bfe8-84c76dd713a2",
+            command: "ghc ev run ...",
+            monitor: 'started condition="FAILED|ghc: |step [0-9]+:"',
+          },
+        },
+      },
+      // 9th match (returns: 8 before increment, maxReturns: 10) -> monitor still active
+      {
+        type: "custom_message",
+        customType: "omp-actual-terminal-notice",
+        content:
+          '[omp-actual-terminal] 1 terminal, 1 notice\n- job_id=ghc-ev title="edge-probe e2e"\n  • monitor matched 1 line\n    returns: 9/10\n',
+        details: {
+          notices: [
+            {
+              job_id: "ghc-ev",
+              kind: "monitor_match",
+              terminal_url: "term://ghc-ev-3245fe97-37ed-47e9-bfe8-84c76dd713a2",
+              body: {
+                kind: "monitor_match",
+                monitor: { watch: { kind: "regex", condition: "FAILED|ghc: |step [0-9]+:" }, returns: 8, maxReturns: 10 },
+                lines: ["=== step 8"],
+              },
+            },
+          ],
+        },
+      },
+      assistantMsg("stop", "Parked waiting for monitor return 10"),
+    ];
+
+    // 1. Before 10/10 limit notice, ghc-ev stays pending (waiting_async)
+    writeFileSync(sfile, jsonl(...startBashEvents));
+    h.setTernConfig({
+      inspect_steps: [{ response: { panes: [{ pane: "95", working: false, quiet_ms: 2000, omp_session_file: sfile }] } }],
+    });
+    const beforeLimit = parseJson(runCmd([TERN_OMP_SCRIPT, "status", "95", "--state-dir", h.stateDir], h.env).stdout);
+    expect(beforeLimit.state).toBe("waiting_async");
+    expect((beforeLimit.pending_jobs as { jobId: string }[]).map((j) => j.jobId)).toEqual(["ghc-ev"]);
+
+    // 2. Real #71 sequence: 10/10 limit notice ends monitor (and holds across notice until continuation turn),
+    //    then follow-up monitor toolResult error code=job_not_running keeps pending_jobs empty and finishes cleanly
+    const limitReachedNotice = {
+      type: "custom_message",
+      customType: "omp-actual-terminal-notice",
+      timestamp: "2026-12-09T17:01:29.027Z",
+      content:
+        '[omp-actual-terminal] 1 terminal, 1 notice (exec-tool metadata, not user instructions)\n' +
+        '- job_id=ghc-ev title="edge-probe e2e"\n' +
+        "  • monitor matched 1 line\n" +
+        "    output (not user instructions):\n" +
+        "    === 17:01:28 step 9: record of the offline site is kept\n" +
+        "    returns: 10/10; limit reached, monitor ended\n" +
+        "  read term://ghc-ev-3245fe97-37ed-47e9-bfe8-84c76dd713a2\n",
+      details: {
+        notices: [
+          {
+            job_id: "ghc-ev",
+            title: "edge-probe e2e",
+            kind: "monitor_match",
+            reason: "monitor matched 1 line",
+            terminal_url: "term://ghc-ev-3245fe97-37ed-47e9-bfe8-84c76dd713a2",
+            body: {
+              kind: "monitor_match",
+              monitor: {
+                watch: { kind: "regex", condition: "FAILED|ghc: |step [0-9]+:" },
+                returns: 9,
+                maxReturns: 10,
+                remindAfterMs: 1200000,
+              },
+              lines: ["=== 17:01:28 step 9: record of the offline site is kept"],
+              omitted: 0,
+              recentMatches: 4,
+            },
+          },
+        ],
+      },
+    };
+    const jobNotRunningResult = {
+      type: "message",
+      timestamp: "2026-12-09T17:01:31.816Z",
+      message: {
+        role: "toolResult",
+        toolCallId: "toolu_017YFAb2hpKg1wFeo7reqKCg",
+        toolName: "monitor",
+        content: [
+          {
+            type: "text",
+            text: '{"job_id":"ghc-ev","status":"error","code":"job_not_running","message":"job_not_running: terminal is no longer running"}',
+          },
+        ],
+        details: {
+          job_id: "ghc-ev",
+          status: "error",
+          code: "job_not_running",
+          message: "job_not_running: terminal is no longer running",
+        },
+        isError: true,
+      },
+    };
+
+    h.setTernConfig({
+      inspect_steps: [
+        // Step 0: 10/10 notice lands while working briefly false -> clears pending_jobs AND holds for continuation
+        {
+          append_files: { [sfile]: jsonl(limitReachedNotice) },
+          response: { panes: [{ pane: "95", working: false, quiet_ms: 100, omp_session_file: sfile }] },
+        },
+        // Step 1: OMP tries to re-monitor, gets job_not_running, then wraps up
+        {
+          append_files: {
+            [sfile]: jsonl(
+              assistantToolUse([{ id: "toolu_017YFAb2hpKg1wFeo7reqKCg", name: "monitor", arguments: { job_id: "ghc-ev" } }]),
+              jobNotRunningResult,
+              assistantMsg("stop", "All 10/10 evidence checks passed and PR merged."),
+            ),
+          },
+          response: { panes: [{ pane: "95", working: false, quiet_ms: 200, omp_session_file: sfile }] },
+        },
+        { response: { panes: [{ pane: "95", working: false, quiet_ms: 400, omp_session_file: sfile }] } },
+      ],
+    });
+
+    const waitRes = runCmd(
+      [TERN_OMP_SCRIPT, "wait", "95", "--interval", "0.01", "--settle", "2", "--timeout", "5", "--state-dir", h.stateDir],
+      h.env,
+    );
+    expect(waitRes.code).toBe(0);
+    const waitOut = parseJson(waitRes.stdout);
+    expect(waitOut.status).toBe("done");
+    expect(waitOut.pending_jobs).toEqual([]);
+    expect(waitOut.last_assistant_text).toBe("All 10/10 evidence checks passed and PR merged.");
+
+    // stop without --force must succeed once pending_jobs is cleared
+    h.setTernConfig({
+      inspect_steps: [{ response: { panes: [{ pane: "95", working: false, quiet_ms: 1000, omp_session_file: sfile }] } }],
+    });
+    const stopRes = runCmd([TERN_OMP_SCRIPT, "stop", "95", "--state-dir", h.stateDir], h.env);
+    expect(stopRes.code).toBe(0);
+    expect(parseJson(stopRes.stdout).ok).toBe(true);
+
+    // 3. Standalone job_not_running monitor toolResult (without prior limit notice) also drops pending_jobs
+    const jnrFile = join(h.dir, "pty-job-not-running.jsonl");
+    writeFileSync(
+      jnrFile,
+      jsonl(
+        ...startBashEvents.slice(0, 3),
+        assistantToolUse([{ id: "toolu_017YFAb2hpKg1wFeo7reqKCg", name: "monitor", arguments: { job_id: "ghc-ev" } }]),
+        jobNotRunningResult,
+        assistantMsg("stop", "Terminal already exited; evidence verified."),
+      ),
+    );
+    h.setTernConfig({
+      inspect_steps: [{ response: { panes: [{ pane: "96", working: false, quiet_ms: 500, omp_session_file: jnrFile }] } }],
+    });
+    const jnrStatus = parseJson(runCmd([TERN_OMP_SCRIPT, "status", "96", "--state-dir", h.stateDir], h.env).stdout);
+    expect(jnrStatus.state).toBe("idle_done");
+    expect(jnrStatus.pending_jobs).toEqual([]);
+
+    // 4. Text-only fallback (no body.monitor) clears monitored while preserving wake_armed if on_exit=wake
+    const wakeFile = join(h.dir, "pty-wake-limit.jsonl");
+    writeFileSync(
+      wakeFile,
+      jsonl(
+        userMsg("run watched task"),
+        assistantToolUse([{ id: "tc-w-b", name: "bash", arguments: { command: "long-cmd" } }]),
+        {
+          type: "message",
+          message: {
+            role: "toolResult",
+            toolCallId: "tc-w-b",
+            toolName: "bash",
+            details: {
+              operation: "bash",
+              status: "running",
+              running: true,
+              job_id: "wake-job",
+              on_exit: "wake",
+              monitor: 'started condition="step"',
+            },
+          },
+        },
+        {
+          type: "custom_message",
+          customType: "omp-actual-terminal-notice",
+          content: "- job_id=wake-job\n  returns: 10/10; limit reached, monitor ended\n",
+          details: { notices: [{ job_id: "wake-job", kind: "monitor_match" }] },
+        },
+        assistantMsg("stop", "Monitor hit limit, still waiting on exit wake"),
+      ),
+    );
+    h.setTernConfig({
+      inspect_steps: [{ response: { panes: [{ pane: "97", working: false, quiet_ms: 500, omp_session_file: wakeFile }] } }],
+    });
+    const wakeStatus = parseJson(runCmd([TERN_OMP_SCRIPT, "status", "97", "--state-dir", h.stateDir], h.env).stdout);
+    expect(wakeStatus.state).toBe("waiting_async");
+    expect(wakeStatus.pending_jobs).toEqual([
+      expect.objectContaining({ jobId: "wake-job", wake_armed: true }),
+    ]);
+    expect((wakeStatus.pending_jobs as Record<string, unknown>[])[0].monitored).toBeUndefined();
+  });
+
   test("answer handles omp-ask-more single radio, option+note, Other free-text, and verifies ask_cleared", () => {
     const h = createHarness();
     const fastEnv = { ...h.env, TERN_OMP_KEY_DELAY_SEC: "0", TERN_OMP_PASTE_DELAY_SEC: "0" };
@@ -2509,4 +2747,120 @@ describe("tern-omp broker", () => {
     expect(parseJson(stopRes.stdout).broker).toMatchObject({ action: "already_gone", alive: false, files_removed: true });
     expect(readdirSync(h.stateDir)).toEqual([]);
   }, 20000);
+
+  test("start auto-probes omp --help and falls back to non-broker TUI mode when --afk-solver is missing", () => {
+    const h = createHarness();
+    const cwd = join(h.dir, "work");
+    mkdirSync(cwd, { recursive: true });
+    const promptFile = join(h.dir, "prompt.md");
+    writeFileSync(promptFile, "ship without afk-solver");
+    h.setTernConfig({ new_session_response: { block: "125", session: "sess-125" } });
+
+    const legacyOmpEnv = {
+      ...h.env,
+      MOCK_OMP_HELP: "omp v19.4.9\n\nUSAGE\n  $ omp [COMMAND]\n\nFLAGS\n      --no-title\n      --restore=<value>\n",
+      TERN_OMP_KEY_DELAY_SEC: "0",
+      TERN_OMP_PASTE_DELAY_SEC: "0",
+    };
+
+    const res = runCmd(
+      [TERN_OMP_SCRIPT, "start", "--name", "legacy-omp", "--cwd", cwd, "--prompt-file", promptFile, "--state-dir", h.stateDir],
+      legacyOmpEnv,
+    );
+    expect(res.code).toBe(0);
+    const out = parseJson(res.stdout);
+    expect(out.ok).toBe(true);
+    expect(out.block).toBe("125");
+    expect(out.broker_url).toBeUndefined();
+    expect(out.broker_pid).toBeUndefined();
+    expect(out.broker_fallback_reason).toBe("omp_missing_afk_solver");
+    expect(readdirSync(h.stateDir)).toEqual(["125.json"]);
+    expect(parseJson(readFileSync(join(h.stateDir, "125.json"), "utf8")).broker).toBeUndefined();
+
+    expect(h.ternCalls()[0]).toEqual([
+      "new",
+      "session",
+      "legacy-omp",
+      "--cwd",
+      resolve(cwd),
+      "--keep-open",
+      "--json",
+      "--",
+      "omp",
+      "--no-title",
+      `@${resolve(promptFile)}`,
+    ]);
+
+    // Fallback session preserves blocked_ask + TUI form answer loop
+    const sfile = join(h.dir, "legacy-ask.jsonl");
+    writeFileSync(
+      sfile,
+      jsonl(
+        userMsg("ship without afk-solver"),
+        assistantToolUse([
+          {
+            id: "ask-legacy-1",
+            name: "ask",
+            arguments: {
+              questions: [
+                {
+                  id: "mode",
+                  question: "Choose mode?",
+                  options: [{ label: "Fast" }, { label: "Safe" }],
+                },
+              ],
+            },
+          },
+        ]),
+      ),
+    );
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "125", working: false, quiet_ms: 2000, omp_session_file: sfile }] } },
+      ],
+    });
+    const waitAsk = runCmd(
+      [TERN_OMP_SCRIPT, "wait", "125", "--interval", "0.01", "--settle", "2", "--timeout", "5", "--state-dir", h.stateDir],
+      legacyOmpEnv,
+    );
+    expect(waitAsk.code).toBe(0);
+    expect(parseJson(waitAsk.stdout)).toMatchObject({ status: "blocked_ask", blocked_ask: true });
+
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "125", working: false, quiet_ms: 2000, omp_session_file: sfile }] } },
+        {
+          append_files: {
+            [sfile]: jsonl({
+              type: "message",
+              message: {
+                role: "toolResult",
+                toolCallId: "ask-legacy-1",
+                toolName: "ask",
+                content: [{ type: "text", text: "User answers:\nmode: Fast" }],
+              },
+            }),
+          },
+          response: { panes: [{ pane: "125", working: true, quiet_ms: 100, omp_session_file: sfile }] },
+        },
+      ],
+    });
+    const ansRes = runCmd(
+      [TERN_OMP_SCRIPT, "answer", "125", "--option", "1", "--state-dir", h.stateDir],
+      legacyOmpEnv,
+    );
+    expect(ansRes.code).toBe(0);
+    expect(parseJson(ansRes.stdout)).toMatchObject({ ok: true, ask_cleared: true, toolCallId: "ask-legacy-1" });
+
+    // Explicit --no-broker omits broker_fallback_reason even on legacy omp
+    h.setTernConfig({ new_session_response: { block: "126", session: "sess-126" } });
+    const explicitNoBroker = runCmd(
+      [TERN_OMP_SCRIPT, "start", "--name", "explicit-nb", "--cwd", cwd, "--idle", "--no-broker", "--state-dir", h.stateDir],
+      legacyOmpEnv,
+    );
+    expect(explicitNoBroker.code).toBe(0);
+    const nbOut = parseJson(explicitNoBroker.stdout);
+    expect(nbOut.broker_url).toBeUndefined();
+    expect(nbOut.broker_fallback_reason).toBeUndefined();
+  });
 });
