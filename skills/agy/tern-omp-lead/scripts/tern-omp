@@ -9,7 +9,7 @@ import time
 DEFAULT_STATE_DIR = "/tmp/tern-omp-state"
 PASTE_BYTE_LIMIT = 4096
 TERMINAL_STOP_REASONS = ("stop", "length", "error")
-DONE_ASYNC_STATES = ("completed", "failed", "cancelled", "canceled", "done", "error")
+DONE_ASYNC_STATES = ("completed", "failed", "cancelled", "canceled", "done", "error", "stopped")
 
 
 class JsonArgumentParser(argparse.ArgumentParser):
@@ -191,11 +191,138 @@ def empty_parsed():
         "pending_jobs": [],
         "blocked_ask": False,
         "ask_tool_call_ids": [],
+        "pending_asks": [],
         "last_assistant_text": "",
         "error_message": None,
         "last_event_at": None,
         "recent_tools": [],
     }
+
+
+def truncate_inline(value, limit=160):
+    if not isinstance(value, str):
+        return None
+    compact = " ".join(value.split())
+    if not compact:
+        return None
+    if len(compact) <= limit:
+        return compact
+    return compact[: limit - 1] + "…"
+
+
+def extract_tool_summary(tc_name, arguments):
+    if not isinstance(arguments, dict):
+        return None
+    if tc_name == "subagent_swarm":
+        for field in ("goal", "i", "name", "request"):
+            summary = truncate_inline(arguments.get(field), 160)
+            if summary:
+                return summary
+    elif tc_name == "bash":
+        for field in ("i", "command"):
+            summary = truncate_inline(arguments.get(field), 160)
+            if summary:
+                return summary
+    else:
+        for field in ("i", "goal", "command", "path"):
+            summary = truncate_inline(arguments.get(field), 160)
+            if summary:
+                return summary
+    return None
+
+
+def extract_ask_summary(tc_id, arguments):
+    item = {"toolCallId": tc_id}
+    if not isinstance(arguments, dict):
+        return item
+    intent = truncate_inline(arguments.get("i"), 160)
+    if intent:
+        item["intent"] = intent
+    questions = arguments.get("questions")
+    if isinstance(questions, list):
+        extracted = []
+        for q in questions:
+            if not isinstance(q, dict):
+                continue
+            q_entry = {}
+            for key in ("id", "header", "question"):
+                val = q.get(key)
+                if isinstance(val, str) and val.strip():
+                    q_entry[key] = val.strip()
+            raw_opts = q.get("options")
+            if isinstance(raw_opts, list):
+                opts = []
+                for opt in raw_opts:
+                    if isinstance(opt, dict):
+                        label = opt.get("label")
+                        if isinstance(label, str) and label.strip():
+                            opts.append(label.strip())
+                    elif isinstance(opt, str) and opt.strip():
+                        opts.append(opt.strip())
+                if opts:
+                    q_entry["options"] = opts
+            if q_entry:
+                extracted.append(q_entry)
+        if extracted:
+            item["questions"] = extracted
+    elif isinstance(arguments.get("html"), str) and arguments["html"].strip():
+        html = arguments["html"].strip()
+        item["html"] = html[:1000] + ("…" if len(html) > 1000 else "")
+    return item
+
+
+def drop_pending_job(pending_jobs, tc_id=None, job_id=None):
+    if tc_id is not None:
+        pending_jobs.pop(str(tc_id), None)
+    if job_id is not None:
+        jid_str = str(job_id)
+        to_drop = [
+            key
+            for key, val in pending_jobs.items()
+            if key == jid_str or str(val.get("jobId")) == jid_str
+        ]
+        for key in to_drop:
+            pending_jobs.pop(key, None)
+
+
+def settle_jobs_from_details(pending_jobs, details, delivered=False):
+    if not isinstance(details, dict):
+        return
+    jobs = details.get("jobs")
+    if isinstance(jobs, list):
+        for job in jobs:
+            if not isinstance(job, dict):
+                continue
+            if delivered or job.get("status") in DONE_ASYNC_STATES:
+                jid = job.get("jobId")
+                if jid is None:
+                    jid = job.get("id")
+                if jid is not None:
+                    drop_pending_job(pending_jobs, job_id=jid)
+    if delivered:
+        top_jid = details.get("jobId")
+        if top_jid is None:
+            top_jid = details.get("id")
+        if top_jid is not None:
+            drop_pending_job(pending_jobs, job_id=top_jid)
+    proc = details.get("proc")
+    if isinstance(proc, dict):
+        proc_jobs = proc.get("jobs")
+        if isinstance(proc_jobs, list):
+            for job in proc_jobs:
+                if isinstance(job, dict) and job.get("status") in DONE_ASYNC_STATES:
+                    jid = job.get("jobId")
+                    if jid is None:
+                        jid = job.get("id")
+                    if jid is not None:
+                        drop_pending_job(pending_jobs, job_id=jid)
+        single = proc.get("job")
+        if isinstance(single, dict) and single.get("status") in DONE_ASYNC_STATES:
+            jid = single.get("jobId")
+            if jid is None:
+                jid = single.get("id")
+            if jid is not None:
+                drop_pending_job(pending_jobs, job_id=jid)
 
 
 def extract_text_from_content(content):
@@ -222,6 +349,7 @@ def parse_session_jsonl(session_file, max_chars=None):
     stop_error_kind = None
     pending_jobs = {}
     open_asks = {}
+    tool_call_summaries = {}
     last_assistant_text = ""
     error_message = None
     last_event_at = None
@@ -252,32 +380,67 @@ def parse_session_jsonl(session_file, max_chars=None):
                 if ts is not None:
                     last_event_at = ts
 
-                if etype == "custom" and entry.get("customType") == "provider_refusal":
-                    data = entry.get("data")
-                    err_msg = data.get("errorMessage") if isinstance(data, dict) else None
-                    stop_error_kind = "provider_refusal"
-                    error_message = (
-                        err_msg
-                        if isinstance(err_msg, str) and err_msg
-                        else "provider_refusal"
-                    )
-                    continue
+                if etype == "custom":
+                    ctype = entry.get("customType")
+                    if ctype == "provider_refusal":
+                        data = entry.get("data")
+                        err_msg = data.get("errorMessage") if isinstance(data, dict) else None
+                        stop_error_kind = "provider_refusal"
+                        error_message = (
+                            err_msg
+                            if isinstance(err_msg, str) and err_msg
+                            else "provider_refusal"
+                        )
+                        continue
 
-                if etype == "custom" and entry.get("customType") == "job_result":
-                    data = entry.get("data")
-                    if isinstance(data, dict):
-                        tc_id = data.get("toolCallId")
-                        job_id = data.get("jobId")
-                        if tc_id is not None:
-                            pending_jobs.pop(str(tc_id), None)
-                        if job_id is not None:
-                            to_drop = [
-                                key
-                                for key, val in pending_jobs.items()
-                                if key == str(job_id) or val.get("jobId") == job_id
-                            ]
-                            for key in to_drop:
-                                pending_jobs.pop(key, None)
+                    if ctype in ("session_exit", "session_activation"):
+                        pending_jobs.clear()
+                        open_asks.clear()
+                        continue
+
+                    if ctype == "subagent_reactivation":
+                        agent_id = entry.get("data")
+                        if isinstance(agent_id, str) and agent_id and "." not in agent_id:
+                            job_entry = {
+                                "toolCallId": None,
+                                "toolName": "subagent_swarm",
+                                "jobId": agent_id,
+                                "type": "task",
+                                "restored": True,
+                            }
+                            if ts is not None:
+                                job_entry["started_at"] = ts
+                            pending_jobs[agent_id] = job_entry
+                        continue
+
+                    if ctype == "job_result":
+                        data = entry.get("data")
+                        if isinstance(data, dict):
+                            tc_id = data.get("toolCallId")
+                            job_id = data.get("jobId")
+                            if job_id is None:
+                                res_obj = data.get("result")
+                                if isinstance(res_obj, dict):
+                                    res_det = res_obj.get("details")
+                                    if isinstance(res_det, dict):
+                                        res_async = res_det.get("async")
+                                        if isinstance(res_async, dict):
+                                            job_id = res_async.get("jobId")
+                            drop_pending_job(pending_jobs, tc_id=tc_id, job_id=job_id)
+                        continue
+
+                if etype == "custom_message":
+                    ctype = entry.get("customType")
+                    details = entry.get("details")
+                    if ctype == "fleet-receipt" and isinstance(details, dict):
+                        if details.get("status") in DONE_ASYNC_STATES:
+                            ref = details.get("ref") or details.get("name")
+                            if ref is not None:
+                                drop_pending_job(pending_jobs, job_id=ref)
+                    elif ctype == "async-result":
+                        settle_jobs_from_details(pending_jobs, details, delivered=True)
+                        last_role = "async_result"
+                        last_stop_reason = None
                     continue
 
                 if etype != "message":
@@ -293,6 +456,10 @@ def parse_session_jsonl(session_file, max_chars=None):
                     stop_error_kind = None
                     error_message = None
                     open_asks.clear()
+                elif role == "custom" and msg.get("customType") == "async-result":
+                    settle_jobs_from_details(pending_jobs, msg.get("details"), delivered=True)
+                    last_role = "async_result"
+                    last_stop_reason = None
                 elif role == "assistant":
                     last_role = "assistant"
                     sr = msg.get("stopReason")
@@ -316,11 +483,16 @@ def parse_session_jsonl(session_file, max_chars=None):
                             if item.get("type") == "toolCall":
                                 tc_name = item.get("name")
                                 tc_id = item.get("id")
+                                tc_args = item.get("arguments")
                                 if tc_name:
                                     recent_tools.append({"name": tc_name, "id": tc_id})
+                                    if tc_id is not None:
+                                        summary = extract_tool_summary(tc_name, tc_args)
+                                        if summary:
+                                            tool_call_summaries[str(tc_id)] = summary
                                 if tc_name == "ask" and sr != "aborted":
                                     ask_key = str(tc_id) if tc_id is not None else f"ask-{idx}"
-                                    open_asks[ask_key] = True
+                                    open_asks[ask_key] = extract_ask_summary(tc_id, tc_args)
                 elif role == "toolResult":
                     last_role = "toolResult"
                     last_stop_reason = None
@@ -352,14 +524,25 @@ def parse_session_jsonl(session_file, max_chars=None):
                                 else str(async_info.get("jobId") or f"async-{idx}")
                             )
                             if astate == "running":
-                                pending_jobs[key] = {
+                                job_entry = {
                                     "toolCallId": tc_id,
                                     "toolName": msg.get("toolName"),
                                     "jobId": async_info.get("jobId"),
                                     "type": async_info.get("type"),
                                 }
+                                if ts is not None:
+                                    job_entry["started_at"] = ts
+                                progress = details.get("progress")
+                                if isinstance(progress, list) and progress:
+                                    first_prog = progress[0]
+                                    if isinstance(first_prog, dict) and isinstance(first_prog.get("agent"), str):
+                                        job_entry["agent"] = first_prog["agent"]
+                                if tc_id is not None and str(tc_id) in tool_call_summaries:
+                                    job_entry["summary"] = tool_call_summaries[str(tc_id)]
+                                pending_jobs[key] = job_entry
                             elif astate in DONE_ASYNC_STATES:
-                                pending_jobs.pop(key, None)
+                                drop_pending_job(pending_jobs, tc_id=key, job_id=async_info.get("jobId"))
+                        settle_jobs_from_details(pending_jobs, details, delivered=False)
     except OSError:
         return empty_parsed()
 
@@ -375,6 +558,7 @@ def parse_session_jsonl(session_file, max_chars=None):
         "pending_jobs": list(pending_jobs.values()),
         "blocked_ask": len(open_asks) > 0,
         "ask_tool_call_ids": list(open_asks.keys()),
+        "pending_asks": list(open_asks.values()),
         "last_assistant_text": last_assistant_text,
         "error_message": error_message,
         "last_event_at": last_event_at,
@@ -594,6 +778,8 @@ def cmd_status(args):
                 "last_event_at": None,
                 "pending_jobs": [],
                 "blocked_ask": False,
+                "pending_asks": [],
+                "recent_tools": [],
                 "foreground_process": None,
                 "state": "gone",
             }
@@ -622,6 +808,8 @@ def cmd_status(args):
             "last_event_at": parsed["last_event_at"],
             "pending_jobs": parsed["pending_jobs"],
             "blocked_ask": parsed["blocked_ask"],
+            "pending_asks": parsed["pending_asks"],
+            "recent_tools": parsed["recent_tools"][-5:],
             "foreground_process": fg,
             "state": computed,
         }
@@ -772,6 +960,8 @@ def cmd_wait(args):
     }
     if status != "done" or len(last_parsed["pending_jobs"]) > 0:
         result["recent_tools"] = last_parsed["recent_tools"][-5:]
+    if status == "blocked_ask" or len(last_parsed["pending_asks"]) > 0:
+        result["pending_asks"] = last_parsed["pending_asks"]
     if status == "inspect_failed" and last_err:
         result["error"] = last_err
 
@@ -829,6 +1019,7 @@ def cmd_read(args):
             "recent_tools": [],
             "pending_jobs": [],
             "blocked_ask": False,
+            "pending_asks": [],
         }
         if not args.no_surface:
             payload["surface_tail"] = ""
@@ -861,6 +1052,7 @@ def cmd_read(args):
         "recent_tools": parsed["recent_tools"][-5:],
         "pending_jobs": parsed["pending_jobs"],
         "blocked_ask": parsed["blocked_ask"],
+        "pending_asks": parsed["pending_asks"],
     }
     if not args.no_surface:
         payload["surface_tail"] = get_surface_tail(

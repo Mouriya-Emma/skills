@@ -1043,4 +1043,316 @@ describe("tern-omp", () => {
     expect(stopOut.action).toBe("close");
     expect(stopOut.state_file_found).toBe(false);
   });
+
+  test("subagent_swarm lifecycle enriches pending_jobs, holds across async-result until continuation assistant turn, and completes cleanly", () => {
+    const h = createHarness();
+    const sfile = join(h.dir, "subagent-swarm.jsonl");
+    const startedTs = "2026-12-09T01:00:02Z";
+    const initial = jsonl(
+      userMsg("deliver feature via autonomous omp workflow"),
+      assistantToolUse([
+        {
+          id: "tc-sw-1",
+          name: "subagent_swarm",
+          arguments: {
+            name: "FeatureSwarm",
+            goal: "Implement and verify module A",
+            i: "Starting FeatureSwarm",
+          },
+        },
+      ]),
+      {
+        type: "message",
+        timestamp: startedTs,
+        message: {
+          role: "toolResult",
+          toolCallId: "tc-sw-1",
+          toolName: "subagent_swarm",
+          content: [{ type: "text", text: "Orchestrator `FeatureSwarm` is running in the background." }],
+          details: {
+            async: { state: "running", jobId: "FeatureSwarm", type: "task" },
+            progress: [{ index: 0, id: "FeatureSwarm", agent: "swarm:orchestrator", status: "pending" }],
+          },
+        },
+      },
+      assistantMsg("stop", "Started FeatureSwarm; waiting for its result."),
+    );
+    writeFileSync(sfile, initial);
+
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "87", working: false, quiet_ms: 4000, omp_session_file: sfile }] } },
+      ],
+    });
+    const statusRes = runCmd([TERN_OMP_SCRIPT, "status", "87", "--state-dir", h.stateDir], h.env);
+    expect(statusRes.code).toBe(0);
+    const statusOut = parseJson(statusRes.stdout);
+    expect(statusOut.state).toBe("waiting_async");
+    expect(statusOut.recent_tools).toEqual([{ name: "subagent_swarm", id: "tc-sw-1" }]);
+    expect(statusOut.pending_jobs).toEqual([
+      {
+        toolCallId: "tc-sw-1",
+        toolName: "subagent_swarm",
+        jobId: "FeatureSwarm",
+        type: "task",
+        started_at: startedTs,
+        agent: "swarm:orchestrator",
+        summary: "Implement and verify module A",
+      },
+    ]);
+
+    const deliveryChunk = jsonl(
+      {
+        type: "custom",
+        customType: "job_result",
+        timestamp: "2026-12-09T01:12:00Z",
+        data: {
+          toolCallId: "tc-sw-1",
+          toolName: "subagent_swarm",
+          result: {
+            content: [{ type: "text", text: "Background task FeatureSwarm complete." }],
+            details: { async: { state: "completed", jobId: "FeatureSwarm", type: "task" } },
+          },
+        },
+      },
+      {
+        type: "custom_message",
+        customType: "fleet-receipt",
+        timestamp: "2026-12-09T01:12:00Z",
+        details: { ref: "FeatureSwarm", kind: "agent", name: "FeatureSwarm", status: "done" },
+      },
+      {
+        type: "custom_message",
+        customType: "async-result",
+        timestamp: "2026-12-09T01:12:01Z",
+        details: {
+          jobs: [{ jobId: "FeatureSwarm", type: "task", status: "completed", agentId: "FeatureSwarm" }],
+        },
+      },
+    );
+    const finalChunk = jsonl({
+      ...assistantMsg("stop", "FeatureSwarm succeeded; all checks passed."),
+      timestamp: "2026-12-09T01:12:15Z",
+    });
+
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "87", working: true, quiet_ms: 8000, omp_session_file: sfile }] } },
+        // Delivery lands while working briefly false: must NOT falsely finish with stale interim assistant text
+        {
+          append_files: { [sfile]: deliveryChunk },
+          response: { panes: [{ pane: "87", working: false, quiet_ms: 100, omp_session_file: sfile }] },
+        },
+        { response: { panes: [{ pane: "87", working: true, quiet_ms: 0, omp_session_file: sfile }] } },
+        {
+          append_files: { [sfile]: finalChunk },
+          response: { panes: [{ pane: "87", working: false, quiet_ms: 200, omp_session_file: sfile }] },
+        },
+        { response: { panes: [{ pane: "87", working: false, quiet_ms: 400, omp_session_file: sfile }] } },
+      ],
+    });
+
+    h.resetLogs();
+    const waitRes = runCmd(
+      [TERN_OMP_SCRIPT, "wait", "87", "--interval", "0.01", "--settle", "2", "--timeout", "5", "--state-dir", h.stateDir],
+      h.env,
+    );
+    expect(waitRes.code).toBe(0);
+    const waitOut = parseJson(waitRes.stdout);
+    expect(waitOut.status).toBe("done");
+    expect(waitOut.pending_jobs).toEqual([]);
+    expect(waitOut.last_assistant_text).toBe("FeatureSwarm succeeded; all checks passed.");
+    expect(h.ternCalls().length).toBe(5);
+  });
+
+  test("blocked_ask extracts structured pending_asks for questions[] and html forms in status, read, and wait", () => {
+    const h = createHarness();
+    const sfile = join(h.dir, "ask-structured.jsonl");
+    writeFileSync(
+      sfile,
+      jsonl(
+        userMsg("deploy config"),
+        assistantToolUse([
+          {
+            id: "ask-struct-1",
+            name: "ask",
+            arguments: {
+              i: "Confirming rollout target",
+              questions: [
+                {
+                  id: "target-env",
+                  header: "Target environment",
+                  question: "Which cluster should receive this rollout first?",
+                  options: [
+                    { label: "staging", description: "Roll out to staging first" },
+                    { label: "prod", description: "Roll out directly to prod" },
+                  ],
+                },
+              ],
+            },
+          },
+        ]),
+      ),
+    );
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "88", working: false, quiet_ms: 1000, omp_session_file: sfile }] } },
+      ],
+      capture_response: { text: "Question dialog" },
+    });
+
+    const expectedAsk = [
+      {
+        toolCallId: "ask-struct-1",
+        intent: "Confirming rollout target",
+        questions: [
+          {
+            id: "target-env",
+            header: "Target environment",
+            question: "Which cluster should receive this rollout first?",
+            options: ["staging", "prod"],
+          },
+        ],
+      },
+    ];
+
+    const stRes = runCmd([TERN_OMP_SCRIPT, "status", "88", "--state-dir", h.stateDir], h.env);
+    expect(stRes.code).toBe(0);
+    const stOut = parseJson(stRes.stdout);
+    expect(stOut.state).toBe("blocked_ask");
+    expect(stOut.pending_asks).toEqual(expectedAsk);
+
+    const rdRes = runCmd([TERN_OMP_SCRIPT, "read", "88", "--no-surface", "--state-dir", h.stateDir], h.env);
+    expect(rdRes.code).toBe(0);
+    expect(parseJson(rdRes.stdout).pending_asks).toEqual(expectedAsk);
+
+    const wtRes = runCmd(
+      [TERN_OMP_SCRIPT, "wait", "88", "--interval", "0.01", "--settle", "2", "--timeout", "5", "--state-dir", h.stateDir],
+      h.env,
+    );
+    expect(wtRes.code).toBe(0);
+    const wtOut = parseJson(wtRes.stdout);
+    expect(wtOut.status).toBe("blocked_ask");
+    expect(wtOut.pending_asks).toEqual(expectedAsk);
+
+    writeFileSync(
+      sfile,
+      jsonl(
+        userMsg("html form"),
+        assistantToolUse([
+          {
+            id: "ask-html-1",
+            name: "ask",
+            arguments: { html: "<form><input name='ok' /></form>" },
+          },
+        ]),
+      ),
+    );
+    const htmlStatus = parseJson(runCmd([TERN_OMP_SCRIPT, "status", "88", "--state-dir", h.stateDir], h.env).stdout);
+    expect(htmlStatus.pending_asks).toEqual([
+      { toolCallId: "ask-html-1", html: "<form><input name='ok' /></form>" },
+    ]);
+  });
+
+  test("session_activation clears pre-restart stale pending_jobs and tracks top-level subagent_reactivation until fleet-receipt", () => {
+    const h = createHarness();
+    const sfile = join(h.dir, "restore-boundary.jsonl");
+    writeFileSync(
+      sfile,
+      jsonl(
+        userMsg("original run"),
+        assistantToolUse([{ id: "tc-old-1", name: "subagent_swarm", arguments: { name: "OldOrch" } }]),
+        asyncToolResult("tc-old-1", "OldOrch", "subagent_swarm", "running"),
+        { type: "custom", customType: "session_exit", timestamp: "2026-12-09T02:00:00Z", data: { reason: "exit", kind: "process_exit" } },
+        { type: "custom", customType: "session_activation", timestamp: "2026-12-09T02:01:00Z", data: null },
+        { type: "custom", customType: "subagent_reactivation", timestamp: "2026-12-09T02:01:01Z", data: "RevivedOrch" },
+        // Grandchild reactivation must not block Main's pending_jobs
+        { type: "custom", customType: "subagent_reactivation", timestamp: "2026-12-09T02:01:01Z", data: "RevivedOrch.ChildA" },
+        assistantMsg("stop", "waiting on revived orchestrator"),
+      ),
+    );
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "89", working: false, quiet_ms: 2000, omp_session_file: sfile }] } },
+      ],
+    });
+
+    const beforeSettle = parseJson(runCmd([TERN_OMP_SCRIPT, "status", "89", "--state-dir", h.stateDir], h.env).stdout);
+    expect(beforeSettle.state).toBe("waiting_async");
+    expect(beforeSettle.pending_jobs).toEqual([
+      {
+        toolCallId: null,
+        toolName: "subagent_swarm",
+        jobId: "RevivedOrch",
+        type: "task",
+        restored: true,
+        started_at: "2026-12-09T02:01:01Z",
+      },
+    ]);
+
+    h.setTernConfig({
+      inspect_steps: [
+        {
+          append_files: {
+            [sfile]: jsonl(
+              {
+                type: "custom_message",
+                customType: "fleet-receipt",
+                timestamp: "2026-12-09T02:05:00Z",
+                details: { ref: "RevivedOrch", kind: "agent", name: "RevivedOrch", status: "stopped" },
+              },
+              assistantMsg("stop", "revived run wrapped up"),
+            ),
+          },
+          response: { panes: [{ pane: "89", working: false, quiet_ms: 200, omp_session_file: sfile }] },
+        },
+        { response: { panes: [{ pane: "89", working: false, quiet_ms: 400, omp_session_file: sfile }] } },
+      ],
+    });
+
+    const wtRes = runCmd(
+      [TERN_OMP_SCRIPT, "wait", "89", "--interval", "0.01", "--settle", "2", "--timeout", "5", "--state-dir", h.stateDir],
+      h.env,
+    );
+    expect(wtRes.code).toBe(0);
+    const wtOut = parseJson(wtRes.stdout);
+    expect(wtOut.status).toBe("done");
+    expect(wtOut.pending_jobs).toEqual([]);
+    expect(wtOut.last_assistant_text).toBe("revived run wrapped up");
+  });
+
+  test("wait toolResult snapshot settles completed background jobs in pending_jobs", () => {
+    const h = createHarness();
+    const sfile = join(h.dir, "wait-snapshot.jsonl");
+    writeFileSync(
+      sfile,
+      jsonl(
+        userMsg("run build and wait"),
+        assistantToolUse([{ id: "tc-b-1", name: "bash", arguments: { command: "bun test" } }]),
+        asyncToolResult("tc-b-1", "bun-test-1", "bash", "running"),
+        assistantToolUse([{ id: "tc-w-1", name: "wait" }]),
+        {
+          type: "message",
+          message: {
+            role: "toolResult",
+            toolCallId: "tc-w-1",
+            toolName: "wait",
+            details: {
+              op: "wait",
+              jobs: [{ id: "bun-test-1", type: "bash", status: "completed" }],
+            },
+          },
+        },
+        assistantMsg("stop", "tests finished"),
+      ),
+    );
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "90", working: false, quiet_ms: 500, omp_session_file: sfile }] } },
+      ],
+    });
+    const stOut = parseJson(runCmd([TERN_OMP_SCRIPT, "status", "90", "--state-dir", h.stateDir], h.env).stdout);
+    expect(stOut.state).toBe("idle_done");
+    expect(stOut.pending_jobs).toEqual([]);
+  });
 });

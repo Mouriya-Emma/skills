@@ -3,9 +3,9 @@ name: tern-omp-lead
 description: >-
   AGY 作为技术负责人（Leader / Coordinator）在 Tern 中编排、领导和看护一个或多个 omp 会话完成长程工程任务时必读。
   涵盖 AGY 原生 swarm 与外部 Tern omp 的选型矩阵（纯 AGY swarm vs Issue 树契约交接 vs 单 AGY 直驱单 omp vs
-  AGY Coordinator + Swarm Worker 看护多路独立 Tern omp）、专用 `scripts/tern-omp` 控制脚本（免手搓轮询、
-  双权威源判停、排除 TTSR aborted 与未完结后台 job、防 ask 卡死）、状态外化与 AGENTS.md 缓存保鲜、
-  非阻塞异步看护、独立实跑验收与异常恢复。凡用户在 AGY 中提及用 tern 跑 omp、领导 omp 团队、盯紧 omp、
+  AGY Coordinator + Swarm Worker 看护多路独立 Tern omp）、OMP 自治与零内部干涉原则、专用 `scripts/tern-omp`
+  控制脚本（免手搓轮询、双权威源判停、排除 TTSR aborted 与未完结后台 `subagent_swarm`/异步 job、实时提取 `blocked_ask`
+  结构化问题）、状态外化与 AGENTS.md 缓存保鲜、非阻塞异步看护、独立实跑验收与异常恢复。凡用户在 AGY 中提及用 tern 跑 omp、领导 omp 团队、盯紧 omp、
   长程多波次交付或过夜无人值守驱动 omp 时立即加载。
 ---
 
@@ -55,9 +55,9 @@ description: >-
 |---|---|---|
 | `start` | `tern-omp start --name <sess> --cwd <dir> [--prompt-file <file>] [--idle] [--state-dir /tmp/tern-omp-state] [--window <key>] [-- omp-args...]` | 以 `tern new session ... --keep-open --json -- omp --no-title [omp-args...] [@<abs_file>]` 原生启动并记录 `<state-dir>/<block>.json`（`baseline_users: 0`）。未传 `--idle` 时必须传存在的 `--prompt-file`。返回 `{ok, session_name, session_id, block, baseline_users, state_file}`。 |
 | `send` | `tern-omp send <block> [--prompt-file] <file> [--raw-paste] [--state-dir /tmp/tern-omp-state]` | **必须传已存在的文件路径**（禁传裸字符串）。先采样最新 `user_count` 更新 `baseline_users`；文件 `<= 4096` 字节或传 `--raw-paste` 时 `paste` + 0.4s + `Return`；超过 4096 字节自动发送短指令令 OMP 读取绝对路径文件（`mode: "file_pointer"`）。 |
-| `status` | `tern-omp status <block> [--state-dir /tmp/tern-omp-state]` | 非阻塞聚合 `tern inspect`、`tern process` 与实时 JSONL，返回 `present`、`exited`、`working`、`quiet_ms`、`omp_session_file`、`session_file_exists`、`user_count`、`baseline_users`、`last_stop_reason`、`error_message`、`last_event_at`、`pending_jobs`、`blocked_ask`、`foreground_process` 与 `state`。 |
-| `wait` | `tern-omp wait <block> [--timeout 1200] [--interval 5] [--settle 2] [--max-chars 12000] [--surface-lines 80] [--state-dir /tmp/tern-omp-state]` | 双权威源判停等待器。返回含 `status`、`state_file_found`、`error_message`、`last_event_at`、`last_assistant_text` 的 JSON；超时、`pending_jobs` 非空或异常早退时附带 `recent_tools`、`surface_tail`、`foreground_process`（`provider_refusal`/`assistant_error` 置空 `last_assistant_text`）。退出码：终态/阻塞 `0`，超时 `124`，`inspect_failed` 为 `2`。 |
-| `read` | `tern-omp read <block> [--max-chars 16000] [--surface-lines 80] [--no-surface]` | 读取结构化 pane 信息、`last_assistant_text`、`error_message`、`last_event_at`、近 5 次 `recent_tools`、`pending_jobs`、`blocked_ask` 与可选 `surface_tail`。 |
+| `status` | `tern-omp status <block> [--state-dir /tmp/tern-omp-state]` | 非阻塞聚合 `tern inspect`、`tern process` 与实时 JSONL，返回 `present`、`exited`、`working`、`quiet_ms`、`omp_session_file`、`session_file_exists`、`user_count`、`baseline_users`、`last_stop_reason`、`error_message`、`last_event_at`、`pending_jobs`（含 `jobId`/`toolName`/`agent`/`started_at`/`summary`）、`blocked_ask`、`pending_asks`、`recent_tools`、`foreground_process` 与 `state`。 |
+| `wait` | `tern-omp wait <block> [--timeout 1200] [--interval 5] [--settle 2] [--max-chars 12000] [--surface-lines 80] [--state-dir /tmp/tern-omp-state]` | 双权威源判停等待器。返回含 `status`、`state_file_found`、`error_message`、`last_event_at`、`last_assistant_text` 的 JSON；超时、`pending_jobs` 非空或异常早退时附带 `recent_tools`、`surface_tail`、`foreground_process`，`blocked_ask` 时另附结构化 `pending_asks`（`provider_refusal`/`assistant_error` 置空 `last_assistant_text`）。退出码：终态/阻塞 `0`，超时 `124`，`inspect_failed` 为 `2`。 |
+| `read` | `tern-omp read <block> [--max-chars 16000] [--surface-lines 80] [--no-surface]` | 读取结构化 pane 信息、`last_assistant_text`、`error_message`、`last_event_at`、近 5 次 `recent_tools`、`pending_jobs`、`blocked_ask`、`pending_asks` 与可选 `surface_tail`。 |
 | `stop` | `tern-omp stop <block> [--force] [--kill-session] [--state-dir /tmp/tern-omp-state]` | **防误杀护栏**：`working == true` 或 `pending_jobs` 非空且无 `--force` 时拒绝（exit 1）。默认 `tern close <block>`；`--kill-session` 按 `session_id` 关整会话并删 state 文件，返回 `state_file_found`。**禁用静默无效的 `tern session kill`**（`tern` 按 `[DIR]` 静默忽略并 exit 0 致僵尸会话占配额），一律用 `tern-omp stop <block> --kill-session` 并核验 `{"ok": true}`，兜底为 `tern kill session <session_id>`。 |
 
 ### 3.2 AGY 标准非阻塞调用模板
@@ -92,13 +92,13 @@ BLOCK=$(printf '%s' "$START_JSON" | python3 -c 'import json,sys; print(json.load
 ## 4. 长程任务 10 条核心铁律
 
 1. **双权威源 + 四重判停门限（严禁 `tern wait --until idle=MS`）**
-   只采信 `tern inspect --json` 与 `omp_session_file` JSONL。判 `done` 必须同时满足四条件：(a) `exited == null` 且 `working == false` 连续稳定 `>= settle`（默认 2）次；(b) JSONL 的 `user_count > baseline_users`；(c) 末尾对话消息为 `role == "assistant"` 且 `stopReason in {"stop", "length", "error"}`（严格排除 TTSR 纠偏触发的 `"aborted"` 与工具调用中的 `"toolUse"`）；(d) JSONL 中无未完结后台异步作业（所有 `details.async.state == "running"` 的 `toolCallId` 均已收到 `customType == "job_result"`）。
+   只采信 `tern inspect --json` 与 `omp_session_file` JSONL。判 `done` 必须同时满足四条件：(a) `exited == null` 且 `working == false` 连续稳定 `>= settle`（默认 2）次；(b) JSONL 的 `user_count > baseline_users`；(c) 末尾对话消息为 `role == "assistant"` 且 `stopReason in {"stop", "length", "error"}`（严格排除 TTSR 纠偏触发的 `"aborted"`、工具调用中的 `"toolUse"`，以及 `async-result` 刚注入但主代理尚未完成后续汇总轮次的中间态）；(d) JSONL 中无未完结后台异步作业（覆盖当前进程周期内所有 `details.async.state == "running"` 的 `subagent_swarm`/`task`/`bash`/`eval` 及 `--restore` 恢复的顶层 `subagent_reactivation`，直至收到 `job_result`、`async-result`、`fleet-receipt` 或 `wait`/`proc` 终态快照，并自动以 `session_exit`/`session_activation` 隔离跨进程旧账）。
 
 2. **状态外化与 `AGENTS.md` Prompt Cache 保鲜**
    波次状态、任务账本与调研/验收产物一律外化到 `/tmp/<run>/` 或专用 `TODO.md`。`AGENTS.md` 保持静态（最多在开局写一次 `<= 3` 行指针，或直接通过 `@prompt.md` 传入路径），**严禁在波次推进中反复修改 `AGENTS.md`** 以免击穿全员 Prompt Cache。并行 OMP 严禁同时写入同一份 `TODO.md`，由 L1 Coordinator 独占维护。
 
-3. **整段自包含 `@prompt.md` + 硬禁 `ask`**
-   每轮 Spec 一次性写清目标、可改/禁改范围、验证命令与产物路径，通过 `tern-omp start --prompt-file`（底层 `omp --no-title @<abs_file>`）直传；严禁用 `$(cat ...)` 拼进 shell 命令行，也不要把一个阶段拆成零碎问答反复追喂。Prompt 必须显式禁止调用 `ask` 工具；一旦检测到未决 `ask` toolCall（`not working` 或 `quiet_ms >= 5000`），`tern-omp wait` 会立即以 `blocked_ask` 早退告警。
+3. **整段自包含 `@prompt.md` 与面向目标的契约交付**
+   每轮任务文件一次性写清**目标、工作目录/可改与禁改范围边界、验证契约与产物路径**，通过 `tern-omp start --prompt-file`（底层 `omp --no-title @<abs_file>`）直传；严禁用 `$(cat ...)` 拼进 shell 命令行，也不要把一个阶段拆成零碎问答反复追喂。契约只约束外部目标与目录边界，**不在 prompt 中限制 OMP 内部工具或禁用 `ask`**；当 OMP 确需澄清并调用 `ask` 时，`tern-omp wait` 会以 `blocked_ask` 早退并从 JSONL 提取结构化 `pending_asks`，由 L2 Worker 基于已知上下文作答（涉及重大未决方向时上报 `@coordinator`）。
 
 4. **分层异步看护（禁双重轮询、禁参数倒挂、禁递减短定时）**
    - `run_command` 跑 `tern-omp wait` 时，`WaitMsBeforeAsync` 设 `500`，`NotificationTimeoutSeconds` 必须 `>= wait --timeout`（建议 `1500` 配 `1200` 或 `1800` 配 `1500`）。
@@ -107,8 +107,10 @@ BLOCK=$(printf '%s' "$START_JSON" | python3 -c 'import json,sys; print(json.load
 5. **Worktree 隔离与 `omp_session_file` 实时重读**
    所有并行写手必须各自拥有独立 repo 或 `git worktree`。OMP 创建 worktree 时会通过 `session-move` 动态变更 `omp_session_file` 路径，且冷启动首轮落盘前路径非空但磁盘文件尚未生成；`tern-omp` 每次轮询均实时重读 `tern inspect --json` 的最新 `omp_session_file` 并先判文件存在，切勿把首次读到的旧文件路径写死缓存。
 
-6. **防 4 层嵌套子代理失控**
-   处于 `Coordinator → Worker → OMP` 三层结构时，必须在 Prompt 中约束 OMP 直接执行测试、静态检查与自检，或仅运行短耗时子任务，避免 OMP 内部再扇出长耗时后台 `subagent_swarm` 形成黑盒阻塞。若确有后台作业运行，通过 `tern-omp status` 的 `pending_jobs` 透明追踪。
+6. **OMP 自治与零内部干涉原则**
+   AGY / L2 Worker 只向 OMP 交付**目标、工作目录/范围边界与验收契约**，**绝不指定、限制或禁用 OMP 自身的 `subagent_swarm`、子代理（`task`/`flow`/`fork_task`）、`ask`、skills 或任何内部执行策略**。`tern-omp` 的唯一职责是在零侵入前提下忠实观测权威源（`tern inspect` + JSONL 的 `working`、`pending_jobs`、`pending_asks`、`blocked_ask`）：
+   - OMP 启动 `subagent_swarm` 编排器或后台测试/构建时，其主循环会通过 `agent_pause` 维持 `working: true` 并在 JSONL `pending_jobs` 中暴露活跃作业（含 `jobId`、`agent`、`started_at`、`summary`），完成后再经 `job_result`/`fleet-receipt`/`async-result` 自动唤醒主代理继续收口；遇到单轮 `wait` 超时只要作业在健康推进，应耐心续跑异步 `tern-omp wait`，**严禁打断或要求 OMP 取消其内部子代理**。
+   - 当 OMP 触发 `blocked_ask` 时，读取 `pending_asks`（必要时结合 `surface_tail`），在既有范围边界内直接作答交付；涉及未决架构、产品或权限方向时上报 `@coordinator` 决策后再回复。
 
 7. **结构化回收优先，`timeout` 绝不等于 `done`**
    正常结果优先读取 JSONL 抽出的 `last_assistant_text`（规避 detached pane 默认 `cols=55/80` 带来的折行与界面噪点）；仅在异常、阻塞或空输出时查看 `surface_tail` 与 `foreground_process`。遇到 `wait` 返回 `status: "timeout"`（exit 124），必须先检查 `status` 中的 `working`、`pending_jobs` 与 `foreground_process`，**严禁仅凭磁盘出现半成品文件就在 `working == true` 时调用 `stop` 误杀会话**。
@@ -117,9 +119,9 @@ BLOCK=$(printf '%s' "$START_JSON" | python3 -c 'import json,sys; print(json.load
    OMP 返回 `done` 仅代表其自认为完成。Worker 必须亲自在目标 worktree/环境中实跑关键验证（`git status` / `git diff`、单元或集成测试、二进制版本输出、`gh pr view` checks 状态、服务健康检查），全部核实通过后才可向 Coordinator 汇报 `[done]`。
 
 9. **最小破坏三级恢复（Steer → Interrupt → `--restore`）与安全拒绝处置**
-   - **一级 Steer**：`blocked_ask`、方向跑偏或内部子代理久无收敛，先写简短纠偏文件经 `tern-omp send <BLOCK> <file>` 注入。
-   - **二级 Interrupt**：前台工具进程卡死，先用 `tern process <BLOCK> --json` 核实，再发 `tern send <BLOCK> keys Escape` 或 `Ctrl-c`，确认回稳后补发文件继续。
-   - **三级 Restore**：`omp` 异常退出（`exited != null`）时，保留原 worktree，用 `tern-omp start --name <new> --cwd <worktree> --prompt-file <resume.md> -- --restore <omp_session_file>` 无损断点续跑。
+   - **一级回复 / Steer**：处理 `blocked_ask`（基于 `pending_asks` 回复明确决定），或仅在确认 OMP 偏离外部目标/越出目录边界时，写简短消息文件经 `tern-omp send <BLOCK> <file>` 注入。
+   - **二级 Interrupt**：仅用于确认卡死的前台工具进程（如单测或编译器僵死，须先用 `tern process <BLOCK> --json` 核实，**严禁用于打断健康运行的 `subagent_swarm`**），发送 `tern send <BLOCK> keys Escape` 或 `Ctrl-c`，确认回稳后补发文件继续。
+   - **三级 Restore**：`omp` 异常退出（`exited != null`）时，保留原 worktree，用 `tern-omp start --name <new> --cwd <worktree> --prompt-file <resume.md> -- --restore <omp_session_file>` 无损断点续跑；`tern-omp` 自动以 `session_activation` 隔离旧进程遗留账目，并追踪恢复后的顶层 `subagent_reactivation`。
    - **`provider_refusal` / `assistant_stop_error`**：严禁在已触发安全拒绝的旧会话上重复敏感词做 `send` steer，也不要覆盖原 `-a.md` prompt 文件；应改写去敏规格新建 `-b.md`，关闭旧会话后重启干净会话。
 
 10. **波次清理、配额收口核验与常驻巡检防膨胀**
@@ -149,17 +151,17 @@ Coordinator 调用 `swarm{action: "add", name: "<worker-name>", brief: ...}` 时
 - `stop <block> --kill-session --state-dir /tmp/<run>/state`
 严禁猜测 `tail`/`screen` 等不存在的子命令，严禁使用 `tern wait --until idle=MS`。
 
-【给 OMP 的 Prompt 硬约束】
-写 `/tmp/<run>/prompts/<task>.md` 时必须写明：
-1. 严禁调用 `ask` 工具；遇到次要歧义按既定约束自行做最小风险决策并在终稿说明。
-2. 严禁修改共享 `TODO.md` 或 `AGENTS.md`。
-3. 尽量直接执行测试与验证，避免拉起长耗时后台 `subagent_swarm`。
-4. 完成后输出清晰总结（含变更文件、验证命令与结果）。
+【给 OMP 的任务契约（零内部干涉）】
+写 `/tmp/<run>/prompts/<task>.md` 时只交付外部目标与边界，不干涉 OMP 内部实现：
+1. 写清任务目标、工作目录与可改/禁改范围边界（例如共享 `TODO.md`、`AGENTS.md` 由 Coordinator 独占维护，不在本任务修改范围内）、交付产物与验收标准。
+2. **严禁干涉 OMP 内部工具与执行策略**：不要限制或禁用 OMP 的 `subagent_swarm`、子代理、`ask`、skills 或工作流，由 OMP 自主选择最优执行方式。
+3. 要求完成后输出清晰总结（含变更文件、验证命令与结果）。
 
 【执行与看护纪律】
 1. `start` 拿到 `block` 后，用 `run_command` 后台运行 `tern-omp wait <block> --timeout 1200 --state-dir /tmp/<run>/state`，务必设 `WaitMsBeforeAsync: 500` 且 `NotificationTimeoutSeconds: 1500`，启动后结束本轮等待唤醒。
-2. 若返回 `status: "timeout"`，先跑 `tern-omp status <block>` 与 `tern-omp read <block>` 核查 `working`、`pending_jobs` 与 `foreground_process`，再决定继续 `wait` 或写文件 `send` 纠偏；**严禁在未确认停止时盲目 `stop`**。
-3. 若返回 `blocked_ask` / `assistant_error` / `exited`，按三级恢复（`send` 纠偏 → `Escape`/`Ctrl-c` → `--restore`）处理；若返回 `provider_refusal`（或因安全拒绝触发 `assistant_error`），**严禁在原会话 steer 或覆盖 `-a.md`**，须去敏改写新建 `-b.md` 并关闭旧会话后重启干净会话，必要时上报 `@coordinator`。
+2. 若返回 `status: "timeout"`，先跑 `tern-omp status <block>` 与 `tern-omp read <block>` 核查 `working`、`pending_jobs`、`recent_tools`、`last_event_at` 与 `foreground_process`；若 OMP 正在健康运行 `subagent_swarm`、构建或测试，直接续跑后台 `tern-omp wait` 耐心观测，**严禁打断健康子代理或盲目 `stop`**。
+3. 若返回 `blocked_ask`，读取 `pending_asks`（必要时结合 `surface_tail`）核实问题与选项；在既有范围边界内可直接拍板作答并通过 `tern-omp send` 回复，若涉重大未决方向则先上报 `@coordinator`。
+4. 若返回 `assistant_error` / `exited`，按三级恢复（`send` → `Escape`/`Ctrl-c` → `--restore`）处理；若返回 `provider_refusal`（或因安全拒绝触发 `assistant_error`），**严禁在原会话 steer 或覆盖 `-a.md`**，须去敏改写新建 `-b.md` 并关闭旧会话后重启干净会话，必要时上报 `@coordinator`。
 
 【独立验收与收口】
 OMP 报 `done` 后，不要采信其自述，亲自实跑：
