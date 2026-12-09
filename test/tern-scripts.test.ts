@@ -29,6 +29,7 @@ type MockTernConfig = {
   readonly inspect_steps?: readonly InspectStep[];
   readonly new_session_response?: unknown;
   readonly new_session_exit_code?: number;
+  readonly new_session_sleep?: number;
   readonly probe_url?: string;
   readonly process_response?: unknown;
   readonly capture_response?: unknown;
@@ -54,7 +55,7 @@ type Harness = {
 
 const FAKE_TERN_PY = [
   "#!/usr/bin/env python3",
-  "import json, os, sys",
+  "import json, os, sys, time",
   "cfg_path = os.environ['MOCK_TERN_CONFIG']",
   "log_path = os.environ['MOCK_TERN_LOG']",
   "ctr_path = os.environ['MOCK_TERN_COUNTER']",
@@ -101,6 +102,7 @@ const FAKE_TERN_PY = [
   "    with open(os.environ['MOCK_TERN_PROBE_LOG'], 'a', encoding='utf-8') as f:",
   "        f.write(json.dumps({'cmd': cmd, 'broker_status': broker_status}) + '\\n')",
   "if cmd == 'new':",
+  "    time.sleep(float(cfg.get('new_session_sleep', 0)))",
   "    code = int(cfg.get('new_session_exit_code', 0))",
   "    if code != 0:",
   "        sys.stderr.write('mock new session failure\\n')",
@@ -2161,6 +2163,8 @@ describe("tern-omp broker", () => {
       "--json",
       "--",
       "env",
+      "-u",
+      "OMP_AFK_SOLVER_TOKEN",
       `OMP_AFK_SOLVER_TOKEN_FILE=${tokenFile}`,
       "omp",
       "--no-title",
@@ -2212,6 +2216,27 @@ describe("tern-omp broker", () => {
     expect(readdirSync(h.stateDir)).toEqual([]);
   }, 20000);
 
+  test("start interrupted while tern new session runs still terminates its broker and removes the token file", async () => {
+    const h = createHarness();
+    const cwd = join(h.dir, "work");
+    mkdirSync(cwd, { recursive: true });
+    h.setTernConfig({ new_session_sleep: 30 });
+    const proc = Bun.spawn(
+      [TERN_OMP_SCRIPT, "start", "--name", "interrupted", "--cwd", cwd, "--idle", "--state-dir", h.stateDir],
+      { env: h.env, stdout: "pipe", stderr: "pipe" },
+    );
+    await waitFor(() => h.ternCalls().some((call) => call[0] === "new"), 10000);
+    const brokerState = readdirSync(h.stateDir).find((name) => name.endsWith(".broker.json"));
+    expect(brokerState).toBeDefined();
+    const pid = parseJson(readFileSync(join(h.stateDir, String(brokerState)), "utf8")).pid as number;
+    brokerPids.push(pid);
+    expect(pidAlive(pid)).toBe(true);
+    proc.kill("SIGTERM");
+    expect(await proc.exited).toBe(143);
+    expect(pidAlive(pid)).toBe(false);
+    expect(readdirSync(h.stateDir)).toEqual([]);
+  }, 20000);
+
   test("start --broker-url attaches an external broker that stop leaves running, and refuses an unhealthy one", async () => {
     const h = createHarness();
     const tokenFile = join(h.dir, "shared.token");
@@ -2223,6 +2248,8 @@ describe("tern-omp broker", () => {
     expect(h.ternCalls()[0].slice(7)).toEqual([
       "--",
       "env",
+      "-u",
+      "OMP_AFK_SOLVER_TOKEN",
       `OMP_AFK_SOLVER_TOKEN_FILE=${tokenFile}`,
       "omp",
       "--no-title",
@@ -2280,6 +2307,18 @@ describe("tern-omp broker", () => {
     const quietOut = parseJson(quiet.stdout);
     expect(quietOut).toMatchObject({ status: "timeout", blocked_ask: false, broker_url: url, broker_alive: true });
     expect(quietOut.pending_asks).toBeUndefined();
+    const maskedStatus = parseJson(runCmd([TERN_OMP_SCRIPT, "status", "121", "--state-dir", h.stateDir], h.env).stdout);
+    expect(maskedStatus).toMatchObject({
+      state: "working",
+      blocked_ask: false,
+      pending_asks: [],
+      broker_alive: true,
+      broker_pending_asks: [],
+    });
+    const formRes = runCmd([TERN_OMP_SCRIPT, "answer", "121", "--option", "1", "--state-dir", h.stateDir], h.env);
+    expect(formRes.code).toBe(1);
+    expect(String(parseJson(formRes.stderr).error)).toContain("answer <askId> --file <reply.md> --then-wait 121");
+    expect(h.ternCalls().some((call) => call[0] === "send")).toBe(false);
 
     h.resetLogs();
     const waiting = runAsync(waitCmd("--interval", "5", "--timeout", "30"), h.env);
@@ -2326,6 +2365,8 @@ describe("tern-omp broker", () => {
 
     const blankFile = join(h.dir, "blank.md");
     writeFileSync(blankFile, "  \n\n");
+    const binaryFile = join(h.dir, "binary.md");
+    writeFileSync(binaryFile, Buffer.from([0xff, 0xfe, 0x00, 0x41]));
     const failures: [string[], string][] = [
       [answerCmd("ask-1", "--reply", "again", "--block", "121"), "HTTP 409"],
       [answerCmd("ask-404", "--reply", "x", "--block", "121"), "HTTP 404"],
@@ -2333,6 +2374,8 @@ describe("tern-omp broker", () => {
       [answerCmd("ask-2", "--file", blankFile, "--block", "121"), "reply is empty"],
       [answerCmd("ask-2", "--file", replyFile, "--reply", "x"), "either --file or --reply"],
       [answerCmd("ask-2", "--reply", "x", "--option", "1"), "TUI form flags"],
+      [answerCmd("ask-2", "--reply", "x", "--verify-timeout", "0"), "TUI form flags"],
+      [answerCmd("ask-2", "--file", binaryFile, "--block", "121"), "cannot read reply file"],
       [answerCmd("121", "--then-wait", "121"), "require --file or --reply"],
     ];
     for (const [cmd, message] of failures) {
@@ -2397,13 +2440,38 @@ describe("tern-omp broker", () => {
     expect(readdirSync(h.stateDir)).toEqual([]);
   }, 30000);
 
-  test("status and wait expose broker_alive false and broker_down when the broker dies, and stop still cleans up", async () => {
+  test("a dead broker keeps omp terminal states visible, reports broker_down only while an ask is in flight, and stop still cleans up", async () => {
     const h = createHarness();
     const out = startWithBroker(h, "122");
     const pid = out.broker_pid as number;
     process.kill(pid, "SIGKILL");
     await waitFor(() => !pidAlive(pid));
     const sfile = join(h.dir, "down.jsonl");
+    const waitCmd = [TERN_OMP_SCRIPT, "wait", "122", "--interval", "0.05", "--timeout", "10", "--state-dir", h.stateDir];
+
+    writeFileSync(sfile, jsonl(userMsg("go"), assistantMsg("stop", "Finished without asking")));
+    h.setTernConfig({
+      inspect_steps: [{ response: { panes: [{ pane: "122", working: false, quiet_ms: 4000, omp_session_file: sfile }] } }],
+    });
+    const idleStatus = parseJson(runCmd([TERN_OMP_SCRIPT, "status", "122", "--state-dir", h.stateDir], h.env).stdout);
+    expect(idleStatus).toMatchObject({ state: "idle_done", broker_alive: false, blocked_ask: false, pending_asks: [] });
+    expect(String(idleStatus.broker_error)).toContain("broker unreachable");
+    const done = await runAsync(waitCmd, h.env);
+    expect(done.code).toBe(0);
+    expect(parseJson(done.stdout)).toMatchObject({
+      ok: true,
+      status: "done",
+      broker_alive: false,
+      last_assistant_text: "Finished without asking",
+    });
+
+    h.setTernConfig({
+      inspect_steps: [{ response: { panes: [{ pane: "122", exited: 0, working: false, quiet_ms: 4000, omp_session_file: sfile }] } }],
+    });
+    const exited = await runAsync(waitCmd, h.env);
+    expect(exited.code).toBe(0);
+    expect(parseJson(exited.stdout)).toMatchObject({ status: "exited", broker_alive: false });
+
     writeFileSync(
       sfile,
       jsonl(

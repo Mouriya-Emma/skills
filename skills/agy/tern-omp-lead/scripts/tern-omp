@@ -33,7 +33,10 @@ KEY_STEP_DELAY_SEC = float(os.environ.get("TERN_OMP_KEY_DELAY_SEC", "0.05"))
 PASTE_STEP_DELAY_SEC = float(os.environ.get("TERN_OMP_PASTE_DELAY_SEC", "0.12"))
 BROKER_PROTOCOL_VERSION = 1
 BROKER_NAME = "tern-omp"
+BROKER_TOKEN_ENV = "OMP_AFK_SOLVER_TOKEN"
 BROKER_TOKEN_FILE_ENV = "OMP_AFK_SOLVER_TOKEN_FILE"
+BROKER_FILE_FIELDS = ("token_file", "state_file", "log_file")
+ANSWER_VERIFY_TIMEOUT_SEC = 5.0
 BROKER_KEEPALIVE_SEC = 15.0
 BROKER_READY_TIMEOUT_SEC = 10.0
 BROKER_STOP_TIMEOUT_SEC = 5.0
@@ -130,8 +133,7 @@ def remove_file(path):
     try:
         os.remove(path)
     except OSError:
-        return False
-    return True
+        pass
 
 
 def save_state(state_dir, block, state):
@@ -900,10 +902,10 @@ def compute_state(pane, parsed, baseline_users, probe=None):
     if pane.get("exited") is not None:
         return "exited"
     if probe is not None:
-        if not probe.alive:
-            return "broker_down"
-        if probe.pending:
+        if probe.alive and probe.pending:
             return "ask"
+        if not probe.alive and parsed["blocked_ask"]:
+            return "broker_down"
     working = bool(pane.get("working", False))
     quiet_ms = pane.get("quiet_ms")
     if probe is None and is_ask_blocked(parsed, working, quiet_ms):
@@ -936,7 +938,7 @@ def optional_str(value):
 
 
 def sse_event(name, payload):
-    return f"event: {name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+    return f"event: {name}\ndata: {json.dumps(payload)}\n\n"
 
 
 def sse_terminal_event(record):
@@ -961,15 +963,14 @@ class AskStore:
 
     def submit(self, ask):
         with self._cond:
-            record = self._asks.get(ask["askId"])
-            if record is None:
-                record = dict(ask)
-                record["status"] = "pending"
-                record["receivedAt"] = utc_now_iso()
-                self._asks[ask["askId"]] = record
-                self._pending.append(ask["askId"])
-                self._cond.notify_all()
-            return dict(record)
+            if ask["askId"] in self._asks:
+                return
+            record = dict(ask)
+            record["status"] = "pending"
+            record["receivedAt"] = utc_now_iso()
+            self._asks[ask["askId"]] = record
+            self._pending.append(ask["askId"])
+            self._cond.notify_all()
 
     def get(self, ask_id):
         with self._cond:
@@ -1030,7 +1031,7 @@ class BrokerHandler(BaseHTTPRequestHandler):
         self._dispatch("DELETE")
 
     def _send_json(self, code, payload, headers=()):
-        body = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        body = (json.dumps(payload) + "\n").encode("ascii")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -1208,9 +1209,6 @@ class BrokerHandler(BaseHTTPRequestHandler):
 
 
 class BrokerServer(ThreadingHTTPServer):
-    daemon_threads = True
-    block_on_close = False
-
     def __init__(self, address, family, token, keepalive):
         self.address_family = family
         self.broker_token = token
@@ -1339,7 +1337,7 @@ def broker_request(url, token, method, path, payload=None, timeout=10.0):
     headers = {"Accept": "application/json"}
     data = None
     if payload is not None:
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        data = json.dumps(payload).encode("ascii")
         headers["Content-Type"] = "application/json"
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -1351,7 +1349,7 @@ def broker_request(url, token, method, path, payload=None, timeout=10.0):
         body = decode_json_body(exc.read())
         message = body.get("error") if body and isinstance(body.get("error"), str) else exc.reason
         return BrokerReply(exc.code, body, f"HTTP {exc.code}: {message}")
-    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
+    except (http.client.HTTPException, OSError, ValueError) as exc:
         return BrokerReply(None, None, f"broker unreachable at {url}: {getattr(exc, 'reason', exc)}")
 
 
@@ -1422,10 +1420,10 @@ def owned_broker_paths(state_dir, name):
 
 
 def remove_broker_files(broker):
-    for field in ("token_file", "state_file", "log_file"):
-        path = broker.get(field)
-        if isinstance(path, str) and path:
-            remove_file(path)
+    paths = [broker[field] for field in BROKER_FILE_FIELDS if isinstance(broker.get(field), str) and broker[field]]
+    for path in paths:
+        remove_file(path)
+    return not any(os.path.lexists(path) for path in paths)
 
 
 def read_log_tail(path, limit=2000):
@@ -1437,65 +1435,74 @@ def read_log_tail(path, limit=2000):
 
 
 def abort_spawned_broker(proc, broker):
-    if proc.poll() is None:
+    if proc is not None and proc.poll() is None:
         proc.terminate()
         try:
             proc.wait(timeout=BROKER_STOP_TIMEOUT_SEC)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
-    remove_broker_files(broker)
-    return {"pid": proc.pid, "exit_code": proc.returncode, "files_removed": True}
+    return {
+        "pid": proc.pid if proc is not None else None,
+        "exit_code": proc.returncode if proc is not None else None,
+        "files_removed": remove_broker_files(broker),
+    }
 
 
-def spawn_owned_broker(state_dir, name):
-    broker = owned_broker_paths(state_dir, name)
-    token = secrets.token_urlsafe(32)
-    write_private_text(broker["token_file"], token)
-    log_fd = os.open(broker["log_file"], os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    try:
-        proc = subprocess.Popen(
-            [
-                sys.executable,
-                os.path.abspath(__file__),
-                "broker",
-                "--listen",
-                "127.0.0.1:0",
-                "--token-file",
-                broker["token_file"],
-                "--state-file",
-                broker["state_file"],
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=log_fd,
-            stderr=log_fd,
-            start_new_session=True,
-            close_fds=True,
-        )
-    except OSError as exc:
-        remove_broker_files(broker)
-        return None, None, f"failed to spawn broker: {exc}"
-    finally:
-        os.close(log_fd)
-    broker["pid"] = proc.pid
+def await_broker_ready(proc, broker, token):
     deadline = time.monotonic() + BROKER_READY_TIMEOUT_SEC
-    failure = None
     while True:
         url = load_json_file(broker["state_file"]).get("url")
         if isinstance(url, str):
             broker["url"] = url
             break
         if proc.poll() is not None:
-            failure = f"broker exited with code {proc.returncode} before becoming ready"
-            break
+            return f"broker exited with code {proc.returncode} before becoming ready"
         if time.monotonic() >= deadline:
-            failure = f"broker did not become ready within {BROKER_READY_TIMEOUT_SEC:.0f}s"
-            break
+            return f"broker did not become ready within {BROKER_READY_TIMEOUT_SEC:.0f}s"
         time.sleep(0.05)
-    if failure is None:
-        reply = broker_request(broker["url"], token, "GET", "/v1/health", timeout=5.0)
-        if not broker_health_ok(reply):
-            failure = f"broker health check failed: {reply.error or reply.body}"
+    reply = broker_request(broker["url"], token, "GET", "/v1/health", timeout=5.0)
+    if not broker_health_ok(reply):
+        return f"broker health check failed: {reply.error or reply.body}"
+    return None
+
+
+def spawn_owned_broker(state_dir, name):
+    broker = owned_broker_paths(state_dir, name)
+    token = secrets.token_urlsafe(32)
+    proc = None
+    try:
+        write_private_text(broker["token_file"], token)
+        log_fd = os.open(broker["log_file"], os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    os.path.abspath(__file__),
+                    "broker",
+                    "--listen",
+                    "127.0.0.1:0",
+                    "--token-file",
+                    broker["token_file"],
+                    "--state-file",
+                    broker["state_file"],
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=log_fd,
+                stderr=log_fd,
+                start_new_session=True,
+                close_fds=True,
+            )
+        finally:
+            os.close(log_fd)
+        broker["pid"] = proc.pid
+        failure = await_broker_ready(proc, broker, token)
+    except OSError as exc:
+        abort_spawned_broker(proc, broker)
+        return None, None, f"failed to spawn broker: {exc}"
+    except BaseException:
+        abort_spawned_broker(proc, broker)
+        raise
     if failure is not None:
         log_tail = read_log_tail(broker["log_file"])
         abort_spawned_broker(proc, broker)
@@ -1538,20 +1545,23 @@ def wait_pid_gone(pid, timeout):
     return True
 
 
-def pid_is_broker(pid):
+def pid_is_broker(pid, state_file):
+    if not isinstance(state_file, str) or not state_file:
+        return False
     proc = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True)
     command = proc.stdout.strip()
-    return proc.returncode == 0 and "tern-omp" in command and " broker " in f"{command} "
+    return proc.returncode == 0 and " broker " in command and f"--state-file {state_file}" in command
 
 
 def stop_owned_broker(broker):
     pid = broker.get("pid")
-    token = None
-    if isinstance(broker.get("token_file"), str):
-        token, _ = read_token_file(broker["token_file"])
-    reply = broker_request(broker["url"], token, "POST", "/v1/shutdown", payload={}, timeout=3.0)
+    reply = broker_request(broker["url"], broker["token"], "POST", "/v1/shutdown", payload={}, timeout=3.0)
     action = "shutdown" if reply.status == 200 else "already_gone"
-    if isinstance(pid, int) and not wait_pid_gone(pid, BROKER_STOP_TIMEOUT_SEC) and pid_is_broker(pid):
+    if (
+        isinstance(pid, int)
+        and not wait_pid_gone(pid, BROKER_STOP_TIMEOUT_SEC)
+        and pid_is_broker(pid, broker.get("state_file"))
+    ):
         for signum in (signal.SIGTERM, signal.SIGKILL):
             try:
                 os.kill(pid, signum)
@@ -1560,14 +1570,18 @@ def stop_owned_broker(broker):
             if wait_pid_gone(pid, 2.0):
                 break
         action = "killed"
-    remove_broker_files(broker)
+    files_removed = remove_broker_files(broker)
     return {
         "action": action,
         "url": broker.get("url"),
         "pid": pid,
         "alive": pid_alive(pid) if isinstance(pid, int) else False,
-        "files_removed": True,
+        "files_removed": files_removed,
     }
+
+
+def raise_on_signal(signum, frame):
+    raise SystemExit(128 + signum)
 
 
 def cmd_start(args):
@@ -1601,10 +1615,21 @@ def cmd_start(args):
         if err:
             fail_json(err)
     elif not args.no_broker:
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(signum, raise_on_signal)
         broker, broker_proc, err = spawn_owned_broker(args.state_dir, args.name)
         if err:
             fail_json(f"failed to start broker: {err}")
 
+    try:
+        launch_session(args, abs_cwd, abs_prompt, extra_omp_args, broker, broker_proc)
+    except BaseException:
+        if broker_proc is not None:
+            abort_spawned_broker(broker_proc, broker)
+        raise
+
+
+def launch_session(args, abs_cwd, abs_prompt, extra_omp_args, broker, broker_proc):
     def abort(message, extra=None):
         payload = dict(extra or {})
         if broker_proc is not None:
@@ -1615,7 +1640,12 @@ def cmd_start(args):
     if broker is not None:
         omp_cmd.extend(["--afk-solver", broker["url"]])
         if broker.get("token_file"):
-            omp_cmd = ["env", f"{BROKER_TOKEN_FILE_ENV}={broker['token_file']}"] + omp_cmd
+            omp_cmd = [
+                "env",
+                "-u",
+                BROKER_TOKEN_ENV,
+                f"{BROKER_TOKEN_FILE_ENV}={broker['token_file']}",
+            ] + omp_cmd
 
     tern_args = ["new", "session", args.name, "--cwd", abs_cwd]
     if args.window is not None:
@@ -2425,6 +2455,7 @@ FORM_ANSWER_FLAGS = (
     ("answers_json", "--answers-json"),
     ("answers_file", "--answers-file"),
     ("tool_call_id", "--tool-call-id"),
+    ("verify_timeout", "--verify-timeout"),
     ("no_verify", "--no-verify"),
     ("dry_run", "--dry-run"),
     ("force", "--force"),
@@ -2450,7 +2481,7 @@ def read_reply_text(args):
         try:
             with open(abs_file, "r", encoding="utf-8") as fh:
                 text = fh.read()
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             return None, f"cannot read reply file {args.file}: {exc}"
     if not text.strip():
         return None, "reply is empty; write the natural-language answer before submitting"
@@ -2493,7 +2524,12 @@ def find_broker_for_ask(args, ask_id):
 
 
 def cmd_answer_broker(args):
-    used_form_flags = [flag for name, flag in FORM_ANSWER_FLAGS if getattr(args, name)]
+    used_form_flags = [
+        flag
+        for name, flag in FORM_ANSWER_FLAGS
+        if getattr(args, name) not in (None, [])
+        and getattr(args, name) is not False
+    ]
     if used_form_flags:
         fail_json(f"cannot combine --file/--reply with TUI form flags: {used_form_flags}")
     text, err = read_reply_text(args)
@@ -2536,6 +2572,12 @@ def cmd_answer_broker(args):
 def cmd_answer_form(args):
     block_str = str(args.target)
     state = load_state(args.state_dir, block_str)
+    if broker_from_state(state) is not None:
+        fail_json(
+            f"block {block_str} receives its asks through the HTTP broker; "
+            f"use tern-omp answer <askId> --file <reply.md> --then-wait {block_str}",
+            extra={"block": block_str},
+        )
     window = resolve_window(args.window, state)
 
     pane, inspect_ok, err, _ = inspect_pane(block_str, window=window)
@@ -2663,7 +2705,14 @@ def cmd_answer_form(args):
             if PASTE_STEP_DELAY_SEC > 0:
                 time.sleep(PASTE_STEP_DELAY_SEC)
 
-    verify_timeout = 0.0 if args.no_verify else max(0.0, float(args.verify_timeout))
+    verify_timeout = (
+        0.0
+        if args.no_verify
+        else max(
+            0.0,
+            ANSWER_VERIFY_TIMEOUT_SEC if args.verify_timeout is None else float(args.verify_timeout),
+        )
+    )
     ask_key = target_spec.get("key")
     tc_id = target_spec.get("toolCallId")
 
@@ -2870,11 +2919,11 @@ def run_wait(block_str, args):
 
                 if broker is not None:
                     probe = probe_broker(broker)
-                    if probe.alive:
+                    if probe.alive and probe.pending:
+                        status = "ask"
+                        break
+                    if probe.alive or not parsed["blocked_ask"]:
                         broker_fail_streak = 0
-                        if probe.pending:
-                            status = "ask"
-                            break
                     else:
                         broker_fail_streak += 1
                         if broker_fail_streak >= BROKER_DOWN_STREAK:
@@ -2941,10 +2990,10 @@ def run_wait(block_str, args):
         sleep_for = min(args.interval, max(0.0, args.timeout - elapsed))
         if sleep_for <= 0:
             continue
-        if broker is not None and probe is not None and probe.alive:
+        if probe is not None and probe.alive:
             poll_started = time.monotonic()
             probe = probe_broker(broker, wait=sleep_for)
-            if probe.alive and probe.pending and last_pane is not None:
+            if probe.alive and probe.pending:
                 status = "ask"
                 break
             remaining = sleep_for - (time.monotonic() - poll_started)
@@ -2954,6 +3003,8 @@ def run_wait(block_str, args):
             time.sleep(sleep_for)
 
     elapsed_sec = round(time.monotonic() - started, 2)
+    if broker is not None and probe is None:
+        probe = probe_broker(broker)
     assistant_text = (
         ""
         if status in ("provider_refusal", "assistant_error")
@@ -2980,21 +3031,12 @@ def run_wait(block_str, args):
         "last_assistant_text": assistant_text,
     }
     if status == "ask":
-        first = probe.pending[0]
-        result.update(
-            {
-                "ask_id": first.get("askId"),
-                "session_id": first.get("sessionId"),
-                "cwd": first.get("cwd"),
-                "objective": first.get("objective"),
-                "prompt": first.get("prompt"),
-                "pending_count": len(probe.pending),
-            }
-        )
+        result.update(ask_public(probe.pending[0]))
+        result["pending_count"] = len(probe.pending)
     if broker is not None:
         result["broker_url"] = broker["url"]
-        result["broker_alive"] = probe.alive if probe is not None else None
-        if probe is not None and not probe.alive:
+        result["broker_alive"] = probe.alive
+        if not probe.alive:
             result["broker_error"] = probe.error
     if status != "done" or len(last_parsed["pending_jobs"]) > 0:
         result["recent_tools"] = last_parsed["recent_tools"][-5:]
@@ -3167,12 +3209,12 @@ def cmd_stop(args):
         action = "close"
         extra = {}
 
-    broker_record = state.get("broker")
-    if isinstance(broker_record, dict) and isinstance(broker_record.get("url"), str):
-        if broker_record.get("owned"):
-            extra["broker"] = stop_owned_broker(broker_record)
+    broker = broker_from_state(state)
+    if broker is not None:
+        if broker.get("owned"):
+            extra["broker"] = stop_owned_broker(broker)
         else:
-            extra["broker"] = {"action": "detached", "url": broker_record["url"]}
+            extra["broker"] = {"action": "detached", "url": broker["url"]}
 
     remove_file(state_path(args.state_dir, block_str))
 
@@ -3307,8 +3349,8 @@ def build_parser():
     p_answer.add_argument(
         "--verify-timeout",
         type=float,
-        default=5.0,
-        help="Seconds to verify ask toolResult lands in JSONL (0 skips verification)",
+        default=None,
+        help=f"Seconds to verify ask toolResult lands in JSONL (0 skips verification; default {ANSWER_VERIFY_TIMEOUT_SEC:.0f})",
     )
     p_answer.add_argument(
         "--no-verify",
