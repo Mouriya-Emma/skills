@@ -6,7 +6,7 @@ Prefer an existing `km -p <core>` command: it handles authentication and errors.
 
 1. Inspect installed CLI help for the requested operation before choosing REST. A JSON request is not inherently preferable to a supported CLI command.
 2. Establish the Core and resource owner from the authority table in `../SKILL.md`. For repo-backed Stacks, change `komodo/syncs/` and `stacks/` in the owning workload repo. The API is for inspection, authorized bounded runtime operations or a declared workflow's integration—not a second declaration store. A Stack with an empty repo and non-empty `file_contents` is not repo-declared; its fix is moving it into a workload repo, not editing it through the API.
-3. Determine the live Core version with `GetVersion` (both Cores run Komodo 2.3.4 at the time of writing; the `komodo-cli` 2.3.4 on this workstation has no generic read/write commands, so most gaps end here), then use that version's schema: the `moghtech/komodo` release tag (e.g. `v2.3.4`, request types under `client/core/rs/src/api/`) or a matching local checkout. The official overview is [API and Clients](https://komo.do/docs/ecosystem/api); its linked reference and the demo instance track the latest release, so do not apply them to an older Core. Verify request type, params and response shape before writing a payload. Do not invent type names or copy a create/update config from another version.
+3. Determine the live Core version with `GetVersion` (the homelab Core runs Komodo 2.3.4; the `komodo-cli` 2.3.4 on this workstation has no generic read/write commands, so most gaps end here), then use that version's schema: the `moghtech/komodo` release tag (e.g. `v2.3.4`, request types under `client/core/rs/src/api/`) or a matching local checkout. The official overview is [API and Clients](https://komo.do/docs/ecosystem/api); its linked reference and the demo instance track the latest release, so do not apply them to an older Core. Verify request type, params and response shape before writing a payload. Do not invent type names or copy a create/update config from another version.
 4. Read current resource state and resolve IDs **on this Core**. For example, `ListServers` supplies Server IDs; confirm the target's name/host before using its ID in a Stack operation. Never reuse IDs across Cores.
 
 ## Make a read-only request
@@ -22,7 +22,7 @@ bash "$KM_SKILL/bin/endpoint-run.sh" homelab -- bash -c '
     -d "{\"type\":\"GetVersion\",\"params\":{}}"'
 ```
 
-For trading, pass `trading` as the endpoint name; there is no global profile selection. For Server inventory prefer `km -p <core> ls servers -f json` (it returns `id`, `name`, `info.address`); use REST `ListServers` only when a needed field is missing from the CLI output. Response data may contain sensitive configuration in other read operations: capture it privately and report only necessary nonsecret fields. Do not enable verbose curl or shell tracing.
+Pass the endpoint of the Core that owns the target (`homelab` for every Swarm and Server of the personal infrastructure, VM 130's `trading-local` included); there is no global profile selection. For Server inventory prefer `km -p <core> ls servers -f json` (it returns `id`, `name`, `info.address`); use REST `ListServers` only when a needed field is missing from the CLI output. Response data may contain sensitive configuration in other read operations: capture it privately and report only necessary nonsecret fields. Do not enable verbose curl or shell tracing.
 
 ## Request shape and mutation workflow
 

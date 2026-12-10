@@ -17,7 +17,7 @@ Client connection recipe and recorded deployment observations. Read `homelab-tra
 - `22222` (OpenD telnet console) is loopback-only — not reachable
   off-host. For console ops, ssh into `trading-agent` first.
 
-The OpenD Stack is `restart: "no"` and may be stopped; check `km -p trading ls stacks -a` before diagnosing a `CLOSED` probe as a network problem.
+The OpenD Stack (`opend` on Server `trading-local`) is `restart: "no"` and may be stopped; check `km -p homelab ls stacks -a -s trading-local` before diagnosing a `CLOSED` probe as a network problem.
 
 Reachability probe:
 
@@ -66,11 +66,11 @@ Set `FUTU_PEM_PATH` to stage the recovered key somewhere other than `~/.config/f
 
 This requires `bao-exec`, `base64` and `openssl`. Failed extraction or validation removes the staging file and leaves any existing canonical file unchanged; no partial result becomes `futu.pem`. Validation suppresses key output and uses an empty passphrase explicitly so an unexpected encrypted PEM fails rather than prompting. A successful local parse proves usable private-key syntax/consistency, not server key agreement; verify that through the encrypted quote connection.
 
-`bao-exec` uses the workstation OpenBao identity (`BAO_ADDR`, `BAO_EXEC_AUTH`, `~/.config/bao-exec/{role_id,secret_id}`). Check the existing local setup rather than assuming it is provisioned. A failed read is a credential-integration gap; do not request a pasted PEM.
+`bao-exec` uses the workstation OpenBao identity (`BAO_ADDR`, `BAO_EXEC_AUTH=keycloak`, `~/.config/bao-exec/{client_id,client_secret}`, `BAO_EXEC_ROLE`). Check the existing local setup rather than assuming it is provisioned. A failed read is a credential-integration gap; do not request a pasted PEM.
 
 The PEM in `kv/mouriya-s-lab/homelab-trading/runtime` is the canonical copy. Any client host that needs to talk to opend reads it from there through `bao-exec`; do not copy the PEM into client repos.
 
-Rotation: write the new `FUTU_RSA_PEM_B64` with an `admin` token (`bao kv patch kv/mouriya-s-lab/homelab-trading/runtime FUTU_RSA_PEM_B64=-`, value on stdin), then redeploy the affected Stack: `km -p trading x deploy-stack opend`. A KV write alone deploys nothing.
+Rotation: write the new `FUTU_RSA_PEM_B64` with an `admin` token (`bao kv patch kv/mouriya-s-lab/homelab-trading/runtime FUTU_RSA_PEM_B64=-`, value on stdin), then redeploy the affected Stack: `km -p homelab x deploy-stack opend`. A KV write alone deploys nothing.
 
 ## Python client — minimal working snippet
 
@@ -144,4 +144,4 @@ TW, KR, EU venues, and IN are absent from this recorded protocol set; TW is not 
 - VM 130 lifecycle, mesh enrollment, DNS, registry → IaC repos via
   `iac-projects`.
 - Operating the stack remotely (deploy/restart/destroy/logs) →
-  the `km` skill with `-p trading`.
+  the `km` skill with `-p homelab` (Server `trading-local`).

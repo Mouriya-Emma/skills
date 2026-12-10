@@ -4,8 +4,8 @@ This is Komodo's own resource/user/control-plane state, not application database
 
 ## Establish the actual database target
 
-1. Select the intended Core (`../SKILL.md`); `homelab` and `trading` are independent Cores. Profile/inventory recovery is in `endpoints.md`.
-2. Inspect sanitized CLI configuration and the owning IaC database/backup configuration in the same environment where `km db` will run. **`-p` does not select the database.** `db backup` reads `[database]` / `KOMODO_DATABASE_*`; `db restore` and `db copy` read `[database_target]` / `KOMODO_CLI_DATABASE_TARGET_*` (copy options can override it). Both default to `localhost:27017`. On the current Cores (km-cli 2.3.4) the Core container's `KOMODO_DATABASE_*` env resolves `[database]` to `ferretdb:27017`, no CLI config file is mounted, and `[database_target]` stays at the default, so an in-place restore sets `KOMODO_CLI_DATABASE_TARGET_*` from the Core's `KOMODO_DATABASE_*` first (homelab-tf `.claude/rules/pitfalls/komodo-rebuild-bootstrap-vs-restore.md`).
+1. Select the intended Core (`../SKILL.md`); the personal infrastructure's metadata is the `homelab` Core's, and the other inventory entries are Cores of other deployments. Profile/inventory recovery is in `endpoints.md`.
+2. Inspect sanitized CLI configuration and the owning IaC database/backup configuration in the same environment where `km db` will run. **`-p` does not select the database.** `db backup` reads `[database]` / `KOMODO_DATABASE_*`; `db restore` and `db copy` read `[database_target]` / `KOMODO_CLI_DATABASE_TARGET_*` (copy options can override it). Both default to `localhost:27017`. On the homelab Core (km-cli 2.3.4) the Core container's `KOMODO_DATABASE_*` env resolves `[database]` to `ferretdb:27017`, no CLI config file is mounted, and `[database_target]` stays at the default, so an in-place restore sets `KOMODO_CLI_DATABASE_TARGET_*` from the Core's `KOMODO_DATABASE_*` first (homelab-tf `.claude/rules/pitfalls/komodo-rebuild-bootstrap-vs-restore.md`).
 3. Capture the Core's pre-maintenance resource inventory and identify a recoverable backup destination:
 
    ```bash
@@ -28,7 +28,7 @@ Back up before a Core Compose redeploy, FerretDB/Postgres upgrade or host migrat
 km -p "$core" db backup
 ```
 
-`db backup` writes a timestamped backup folder and then, when `max_backups > 0`, prunes the oldest folders above the limit — a normal backup can delete an older recovery point (`max_backups = 0` disables this). Both current Cores run with `backups_folder = /backups` and `max_backups = 14`; the host side of `/backups` is `/data/komodo/backups` on the homelab Core (homelab-app1) and `/etc/komodo/backups` on the trading Core. The system Procedure `Backup Core Database` exists on both Cores and its schedule switch is declared by the `komodo-core` role in homelab-tf: on the homelab Core it runs daily at 01:00 Asia/Tokyo, on the trading Core it is off (homelab-komodo#186), so a trading backup runs only when requested. Re-check effective configuration rather than trusting these values. The `Stats` collection is not written into the dated folder: every backup rewrites one `Stats.gz` at the backups root.
+`db backup` writes a timestamped backup folder and then, when `max_backups > 0`, prunes the oldest folders above the limit — a normal backup can delete an older recovery point (`max_backups = 0` disables this). The homelab Core runs with `backups_folder = /backups` and `max_backups = 14`; the host side of `/backups` is `/data/komodo/backups` on homelab-app1. The system Procedure `Backup Core Database` runs daily at 01:00 Asia/Tokyo; its schedule switch is declared by the `komodo-core` role in homelab-tf. Re-check effective configuration rather than trusting these values. The `Stats` collection is not written into the dated folder: every backup rewrites one `Stats.gz` at the backups root.
 
 The Core execution alternative is:
 

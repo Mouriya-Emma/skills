@@ -11,7 +11,7 @@ Two namespaces, two authorities. Route by the name's zone or the address's range
 | Network | Zone | Addresses | Name authority |
 |---|---|---|---|
 | Homelab LAN | `hb.lan`, `1.168.192.in-addr.arpa` | `192.168.1.0/24` | CoreDNS on CT 312 (`dns`, `192.168.1.22`, `dns.hb.lan`) — sections "DNS layering" through "LAN step 3" |
-| NetBird VPN | `mouriya.lan` | `100.64.0.0/10` (peers currently `100.85.0.0/16`) | NetBird SaaS management; every peer's own daemon answers — section "NetBird (`mouriya.lan`)" |
+| NetBird VPN | `mouriya.lan`; custom zones `int.237575.xyz` and the CI split-horizon `registry`/`keycloak`/`runner` `.237575.xyz` | `100.64.0.0/10` (peers currently `100.85.0.0/16`) | NetBird SaaS management for peer names; homelab-tf `netbird/main.tf` for groups, access policies, nameserver groups and custom zones; every peer's own daemon answers — section "NetBird (`mouriya.lan`)" |
 
 For LAN names, check how the guest's name is answered by CT 312: direct PVE-plugin discovery or generated zone data. Correlate guest identity, reachability, producer state and DNS responses before selecting scanner, IaC identity, or connectivity repair. A guest need not appear in `lan.hosts` to have a valid plugin-served A record.
 
@@ -127,11 +127,11 @@ Fix connectivity, then go back to LAN step 1.
 
 ## NetBird (`mouriya.lan`)
 
-The peer list, peer FQDNs and overlay IPs belong to NetBird SaaS management; nothing in IaC or on CT 312 stores `mouriya.lan` records. A peer's name is the hostname it enrolled with (`netbird up --hostname`, from `ct-bootstrap` or the VM cloud-init fragment), so it can differ from its `hb.lan` name — CT 312 itself is `unbound.mouriya.lan` (`100.85.197.93`), not `dns.mouriya.lan`.
+The peer list, peer FQDNs and overlay IPs belong to NetBird SaaS management; nothing in IaC or on CT 312 stores `mouriya.lan` records. The NetBird account's groups, access policies, nameserver groups and custom DNS zones are declared in homelab-tf's `netbird/` workspace (`make plan-netbird` / `make apply-netbird` through `iac-projects`), not edited in the dashboard. A peer's name is the hostname it enrolled with (`netbird up --hostname`, from `ct-bootstrap` or the VM cloud-init fragment), so it can differ from its `hb.lan` name — CT 312 itself is `unbound.mouriya.lan` (`100.85.197.93`), not `dns.mouriya.lan`.
 
 Resolution paths:
 
-- **On a NetBird peer** — the local daemon is the resolver for `mouriya.lan` and answers from its peer map: on macOS (userspace interface) at `100.85.255.254:53` via `scutil --dns` supplemental resolvers; on Linux at the peer's own `wt0` IP. The management-side nameserver group sends `hb.lan` and `mouriya.lan` to `192.168.1.22:53`; `netbird status -d` shows it under `Nameservers` with `Available`/unavailable. NetBird cannot publish individual A records, so a few names (e.g. `registry.237575.xyz` → mesh IP) are per-peer `/etc/hosts` overrides; check the client's hosts file before blaming DNS.
+- **On a NetBird peer** — the local daemon is the resolver for `mouriya.lan` and answers from its peer map: on macOS (userspace interface) at `100.85.255.254:53` via `scutil --dns` supplemental resolvers; on Linux at the peer's own `wt0` IP. The management-side nameserver group, distributed only to the `home` group, sends `hb.lan` and `mouriya.lan` to `192.168.1.22:53`; `netbird status -d` shows it under `Nameservers` with `Available`/unavailable. Custom zones are A records the daemon answers only for peers in the zone's distribution groups: `int.237575.xyz` (every access group; each live name points at its site's edge Traefik node, `hl-crit-1` or `vctcn-crit-1`, and the wildcard at `hl-crit-1`) and the split-horizon zones `registry`, `keycloak`, `runner` `.237575.xyz` (only `ci-controller` and `ci-runners`, answering `vctcn-crit-1`; every other peer keeps the public answer). Docker-capable GARM runners additionally pin `registry.237575.xyz` in `/etc/hosts`; check the client's hosts file before blaming DNS.
 - **On a LAN-only client** — unbound on `192.168.1.22` forwards `mouriya.lan` to CT 312's daemon at its `wt0` IP, rendered from `ansible_wt0.ipv4.address` at `make ct-provision-dns` time. If CT 312's NetBird IP changes, the forward points at a dead address until the DNS role is re-applied. `mouriya.lan` is in `unbound_private_domains`; without it unbound strips the CGNAT answers.
 - **Reverse (PTR) for `100.x`** — only NetBird daemons answer it. Unbound's built-in RFC 6303 zone returns authoritative NXDOMAIN for `85.100.in-addr.arpa`, so an empty `dig -x <100.x> @192.168.1.22` is expected, not a fault.
 
@@ -150,7 +150,8 @@ Run on the client that has the problem, in parallel:
 
 | Observation | Cause | Action |
 |---|---|---|
-| Peer absent from `netbird status -d` | Not enrolled, removed, or blocked by NetBird access policy | Check peer and policy in NetBird management; enrollment for homelab guests runs through `ct-bootstrap` / VM cloud-init (`iac-projects`) |
+| Peer absent from `netbird status -d` | Not enrolled, removed, or blocked by NetBird access policy | Check the peer in NetBird management and its group in homelab-tf `netbird/main.tf`: the all-to-all `Default` policy is off, so a peer outside `operators`, `prod`, `ci-controller` and `ci-runners` reaches nothing, and CI peers reach prod only on `:443`, `:8200` and `:9120`; enrollment for homelab guests runs through `ct-bootstrap` / VM cloud-init (`iac-projects`) |
+| Peer answers but a `*.int.237575.xyz` or split-horizon name resolves publicly or not at all | The client is not in that zone's distribution groups, or the record is not declared | Client's group and the zone's records in homelab-tf `netbird/main.tf` |
 | Peer `Connecting` | Registered but offline/unreachable | Fix the peer's host or daemon; DNS is not the fault |
 | Local daemon answers, `@192.168.1.22` returns nothing | `/info` `mouriya.lan` forward ≠ CT 312's current NetBird IP, or CT 312's daemon down | Compare with `[mouriya.lan:self]`; re-apply `make ct-provision-dns` via `iac-projects` for a changed IP; inspect `netbird.service` on CT 312 via `pct exec 312` |
 | `hb.lan` fails on a NetBird peer off the LAN, `mouriya.lan` works | Nameserver group unavailable or `192.168.1.22` unreachable from that peer | `netbird status -d` `Nameservers`; reachability of `192.168.1.22` from the peer |

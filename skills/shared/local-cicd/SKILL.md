@@ -30,9 +30,10 @@ Static lists in this skill are examples/patterns. Treat live GARM + current repo
 |---|---|
 | Source repo | App/plugin/sync code, workflow YAML, artifact naming, app-level deploy trigger. |
 | Runner seam | One GARM controller on VM 181 `vctcn-runner`, pool state in GARM sqlite (not TF). Each onboarded repo has a resident `lxd_local` pool (LXD on VM 181, mesh via VM 181's NetBird peer) and an edge `incus_edge` pool (Incus on the operator's CachyOS laptop, mesh via that laptop's peer) with the same base labels; a common-label job prefers resident and overflows to edge. An edge pool may additionally carry `cachyos` (pve-vctcn#300), which makes jobs requiring it edge-only. A repo that needs arm64 also gets an `incus_oracle` pool (Incus on Oracle A1, host owned by `oracle-iac`, mesh via that host's peer, always enabled, no gate) labelled only `self-hosted,linux,arm64`. See `pve-vctcn/apps/runner/README.md`. |
-| Private registry | `registry.237575.xyz` on VM 182 `vctcn-registry`. The registry + docker_auth Stack (compose, docker_auth config, `ext_auth.sh`) is declared in `vctcn-edge`; VM 182, Keycloak realm `registry` with client and `sa-registry`, the token-signing keypair and the consumer repos' Actions secret are `pve-vctcn/apps/registry`. |
-| Komodo deploy | Workload repo declarations, webhook and value workflow, image release triggers, app onboarding: `km` skill. Komodo installation, registry pull account and Core listener ingress: the IaC repo that installs Komodo (`iac-projects`). |
-| vctcn hosts and edge | `pve-vctcn`: VMs 180–182, Keycloak, GARM, host NAT/DNAT and Cloudflare DNS. `vctcn-edge`: the edge apps on those hosts and CT 171, including NPM, whose proxy hosts are declared in its compose bootstrap. |
+| Mesh boundary | NetBird groups and policies are declared in homelab-tf `netbird/`. VM 181 is in `ci-controller`, garm-edge `<host>-ci` sidecars in `ci-runners`; from those groups CI reaches prod only through the edge Traefik `:443`, OpenBao `:8200` and the Komodo Core `:9120`, and resolves `registry`, `keycloak` and `runner` `.237575.xyz` to `vctcn-crit-1` through split-horizon zones. Edge and arm64 runners of a garm-edge stack without the sidecar leave through their host's own peer (`cachyos`, `oracle-a1`). |
+| Private registry | `registry.237575.xyz`: the `registry` Swarm Stack (registry + docker_auth, `ext_auth.sh`) on `vctcn-swarm` (VM 186 `vctcn-crit-1`), declared in `vctcn-edge` and routed by vctcn-traefik. Keycloak realm `registry` with its client, the token-signing keypair and the consumer repos' Actions secret are `pve-vctcn/apps/registry`; the Core's pull accounts `sa-registry` and `swarm-pull` are homelab-komodo's. |
+| Komodo deploy | Workload repo declarations, webhook and value workflow, image release triggers, app onboarding: `km` skill. Komodo installation, registry pull accounts and Core listener ingress: the IaC repos that install Komodo and the edge (`iac-projects`). |
+| vctcn hosts and edge | `pve-vctcn`: VMs 180–186 (Keycloak, GARM, the `vctcn-registry` Periphery, the `vctcn-swarm` node), host NAT/DNAT and Cloudflare DNS. `vctcn-edge`: the Stacks on `vctcn-swarm`, `oracle-swarm` and `vctcn-registry`, including vctcn-traefik, which routes `registry`, `keycloak` and `runner` `.237575.xyz`. |
 
 ## PR 门禁与合入后重检（所有仓库）
 
@@ -63,7 +64,7 @@ Do not rebuild an executable in Docker after its release workflow already compil
 
 ### A. Image service consumed by Komodo or a host
 
-Use for services like `moat-browser`, `paseo`, and the `runner-canary` sample.
+Use for services like `paseo`, `github-agent-router`, and the `runner-canary` sample.
 
 ```mermaid
 flowchart TD
@@ -110,12 +111,12 @@ Use when an existing authoritative build publishes a release artifact and checks
 
 ### C. Komodo workload repo
 
-Use for repos that declare Komodo Stacks (`komodo/syncs/` + `stacks/`), such as `homelab-apps`, `moat-browser-deploy`, `runner-canary` and `homelab-trading`. The repo layout, its ResourceSync, the GitHub webhook to km and the value workflow are defined in the `km` skill's onboarding section; this skill only covers the CI side of that workflow.
+Use for repos that declare Komodo Stacks (`komodo/syncs/` + `stacks/`), such as `homelab-apps`, `vctcn-edge`, `runner-canary` and `homelab-trading`. The repo layout, its ResourceSync, the GitHub webhook to km and the value workflow are defined in the `km` skill's onboarding section; this skill only covers the CI side of that workflow.
 
 CI rules for the declaration workflow:
 
-- It runs on a GARM pool that has `curl` and `jq` (requested through `--extra-packages`, see below), installs `bao-exec` from its latest release through its own `.github/scripts/install-sync-tools.sh` (asset verified against the release's checksum manifest), and needs mesh access to the Core and both OpenBao nodes.
-- Authenticate with GitHub OIDC (`permissions: id-token: write`; `BAO_EXEC_AUTH=github-actions`, `BAO_EXEC_ROLE=ci-<owner>-<repo>`) and read the repo's `ci` group plus the Core's `komodo-ci-<core>` path through `bao-exec`. No value file, decrypted copy or repository secret is involved, and the script writes no Komodo Variable; a missing ResourceSync or a resource the CI identity may not write fails the job instead of being created on the fly.
+- It runs on a GARM pool that has `curl` and `jq` (requested through `--extra-packages`, see below), installs `bao-exec` from its latest release through its own `.github/scripts/install-sync-tools.sh` (asset verified against the release's checksum manifest), and needs mesh access to the Core (`:9120`) and both OpenBao nodes (`:8200`), which the CI groups' NetBird policies allow.
+- Authenticate with GitHub OIDC (`permissions: id-token: write`; `BAO_EXEC_AUTH=github-actions`, `BAO_EXEC_ROLE=ci-<owner>-<repo>`) and read the repo's `ci` group plus the Core's `kv/mouriya-devops/homelab-tf/komodo-ci-homelab` path through `bao-exec`. No value file, decrypted copy or repository secret is involved, and the script writes no Komodo Variable; a missing ResourceSync or a resource the CI identity may not write fails the job instead of being created on the fly.
 - One job-level `concurrency` group per ResourceSync, `cancel-in-progress: false`.
 - Evidence is the `bao-exec` auth/tooling check, the Sync/Procedure API responses, the terminal `RunSync` or declaration Procedure result, the live Stack repo/branch/file path and its `compose_cmd_wrapper`, and a real runtime smoke of the affected app.
 
@@ -134,11 +135,13 @@ Rules:
 
 Use GARM or a GARM job for any post-merge or release workflow that must:
 
-- reach `*.mouriya.lan`, NetBird peers, homelab services, Komodo, OpenBao, Step-CA, vctcn registry/NPM/edge, or other private endpoints;
+- reach the Komodo Core API, OpenBao, or services behind an edge Traefik over the mesh (`*.int.237575.xyz`, and `registry`, `keycloak`, `runner` `.237575.xyz` through the CI split-horizon zones);
 - publish to `registry.237575.xyz` from inside the mesh/private path;
 - validate production-like nested Docker runner behavior (resident LXD or edge Incus);
 - call Komodo APIs without public ingress;
 - prove a release/deploy path that is consumed by homelab/vctcn infra.
+
+From the CI groups no other prod port is open, so a job must not depend on reaching a host's own service ports (`<host>.mouriya.lan:<port>`, Step-CA, a Periphery); route such a need through an edge Traefik or change the NetBird policy in homelab-tf `netbird/`.
 
 A repo may mix runner classes by responsibility. The PR gate never runs on GARM: `pr.yml` is a hosted `test` check. Mesh/publish/deploy/integration suites belong in the post-merge `ci.yml`, where they may use GARM.
 
@@ -148,20 +151,20 @@ Each onboarded repo gets a GARM repository entity, a resident `lxd_local` pool a
 
 ## Private registry (`registry.237575.xyz`)
 
-Owner: the registry + docker_auth app is `vctcn-edge/stacks/registry`; VM 182, Keycloak realm `registry`, the token-signing keypair and the consumer repos' `KEYCLOAK_REGISTRY_CLIENT_SECRET` are `pve-vctcn/apps/registry`. Read both READMEs ("Authentication flow" in the IaC one) before changing anything here.
+Owner: the registry + docker_auth app is `vctcn-edge/stacks/registry` (Swarm Stack on `vctcn-swarm`); Keycloak realm `registry`, the token-signing keypair and the consumer repos' `KEYCLOAK_REGISTRY_CLIENT_SECRET` are `pve-vctcn/apps/registry`. Read both READMEs ("Authentication flow" in the IaC one) before changing anything here.
 
 ### How authentication works
 
 `registry.237575.xyz` (published via dual-stack gray-cloud `A` + `AAAA` in `pve-vctcn/apps/dns`) uses a two-account model in `docker_auth`:
 
-- **`sa-registry`** (`["pull", "push"]`, for CI build/push and Komodo refreshed account): Docker password is a **Keycloak access token** minted with `client_credentials` (realm `registry`, client `registry`), never the client secret. `docker_auth` introspects that token on every push and pull scope; its lifetime is **1800 seconds** with no refresh, so use the action's `expires-in` output.
-- **`swarm-pull`** (`["pull"]` only, for Docker Swarm nodes and cross-period rescheduling pulls): Docker password is the static long-lived read-only token from OpenBao (`kv/mouriya-s-lab/vctcn-edge/runtime` `REGISTRY_SWARM_PULL_TOKEN`, mirrored to `kv/mouriya-devops/homelab-tf/ops` `registry_swarm_pull_token`).
+- **`sa-registry`** (`["pull", "push"]`, for CI build/push and the Komodo account that single-host Compose Stacks pull with): Docker password is a **Keycloak access token** minted with `client_credentials` (realm `registry`, client `registry`), never the client secret. `docker_auth` introspects that token on every push and pull scope; its lifetime is **1800 seconds** with no refresh, so use the action's `expires-in` output.
+- **`swarm-pull`** (`["pull"]` only, for Swarm Stacks: deploys and cross-period rescheduling pulls): Docker password is the static long-lived read-only token from OpenBao (`kv/mouriya-s-lab/vctcn-edge/runtime` `REGISTRY_SWARM_PULL_TOKEN`, mirrored to `kv/mouriya-devops/homelab-tf/ops` `registry_swarm_pull_token`).
 
 The full flow, runner network path, Komodo/Swarm pull side and failure table are in [references/registry-internals.md](references/registry-internals.md).
 
 ### Onboarding a repo that pushes
 
-GARM onboarding does **not** give a repo registry access. First add the repo to the IaC secret sync in `pve-vctcn/apps/registry/variables.tf` (`registry_consumer_repos_mouriya_s_lab` or `registry_consumer_repos` for moat-lab) and apply that workspace; it writes the Actions secret `KEYCLOAK_REGISTRY_CLIENT_SECRET` and keeps it in sync when the client secret rotates. Never set this secret by hand, never put it in a public repo (public source repos publish through a private deploy repo, as moat-browser does through `moat-browser-deploy`).
+GARM onboarding does **not** give a repo registry access. First add the repo to the IaC secret sync in `pve-vctcn/apps/registry/variables.tf` (`registry_consumer_repos_mouriya_s_lab` or `registry_consumer_repos` for moat-lab) and apply that workspace; it writes the Actions secret `KEYCLOAK_REGISTRY_CLIENT_SECRET` and keeps it in sync when the client secret rotates. Never set this secret by hand, never put it in a public repo (a public source repo publishes through a private deploy repo).
 
 Workflow step:
 

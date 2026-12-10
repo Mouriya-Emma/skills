@@ -18,13 +18,12 @@ Current entries:
 | Endpoint | Owning deployment | `bao_path` | `key_field` / `secret_field` |
 |---|---|---|---|
 | `homelab` | `mouriya-devops/homelab-tf` | `kv/mouriya-devops/homelab-tf/ops` | `komodo_api_key` / `komodo_api_secret` |
-| `trading` | `mouriya-devops/homelab-tf` | `kv/mouriya-devops/homelab-tf/ops` | `komodo_trading_api_key` / `komodo_trading_api_secret` |
 | `soroic` | `Pepgent/iac` | `kv/Pepgent/iac/ops` | `komodo_api_key` / `komodo_api_secret` |
 | `cachyos` | `mouriya-s-lab/build-edge` (`cachyos/komodo`) | `kv/mouriya-s-lab/build-edge/ops` | `komodo_api_key` / `komodo_api_secret` |
 
 Register only a Core that actually exists, from the deployment that owns it, and put its API key in that deployment's OpenBao `ops` path; the workstation reads it with its default `bao-exec` identity. Do not write a key or secret into the inventory file. Keep the directory private (mode `0700`, files `0600`), outside repositories and skill directories. Installing or updating the skill does not populate this inventory.
 
-Known routing: `homelab` is homelab-app1 / VM 110; `trading` is trading-agent / VM 130; `cachyos` runs Komodo 2.2.0, older than the local CLI, so use REST (`api.md`) there. Check each endpoint with a real read (`km -p <name> ls servers`) before relying on it.
+Known routing: `homelab` is homelab-app1 / VM 110, the only Core of the personal infrastructure; every Swarm and single-host Server in `../SKILL.md` is one of its resources. VM 130 trading-agent is its outbound Server `trading-local`, so the Stacks on VM 130 are operated with `km -p homelab`. `soroic` and `cachyos` are the Cores of their owning deployments; `cachyos` runs Komodo 2.2.0, older than the local CLI, so use REST (`api.md`) there. Check each endpoint with a real read (`km -p <name> ls servers`) before relying on it.
 
 ## List and select
 
