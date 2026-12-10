@@ -12,7 +12,7 @@ alwaysApply: true
 - **Web 必须走真实用户路径：** 启动本地 dev server 或使用目标环境，按 `ego-browser` skill 操作浏览器，以真实用户身份完成登录、进入功能、操作、提交和结果/持久化核对；关键节点检查页面、接口及 DB/下游副作用。首页探活、单页 smoke、单接口或 curl 不能替代。
 - 沙箱 dry-run 仅在沙箱即真实运行环境时算端到端验证。
 - issue 树内的 child 按它声明的测试形态验证，整棵树的端到端验证由同一棵树的总体验收 issue 承担（见 `writing-complex-issues`）；单个 issue 和不走 issue 流程的直接改动，仍按本节做完整的 runtime 验证。
-- 委派真实 runtime e2e（PTY、沙箱、浏览器或独立验收）给子代理时，按 `subagent-delegation` 规则选择能启动真实运行会话的档位，不交给只做只读核查的轻量档位。
+- 委派真实 runtime e2e（PTY、沙箱、浏览器或独立验收）给子代理时，按 `subagent-delegation` 规则选择能承担真实运行会话的档位，不交给轻量或纯只读档位。
 
 ## 交付证据
 
