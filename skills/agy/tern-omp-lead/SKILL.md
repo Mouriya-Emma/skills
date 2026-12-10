@@ -58,7 +58,7 @@ description: >-
 
 | 子命令 | 精确签名 | 关键行为与返回 |
 |---|---|---|
-| `start` | `tern-omp start --name <sess> --cwd <dir> [--prompt-file <file>] [--idle] [--state-dir …] [--window <key>] [--no-broker \| --broker-url <url> [--broker-token-file <file>]] [-- omp-args...]` | 未传 `--idle` 须给存在的 `--prompt-file`（`@<abs_file>` 传给 omp）。默认在 `127.0.0.1:0` 拉起专属 Broker 并经 `--afk-solver` + `OMP_AFK_SOLVER_TOKEN_FILE` 启动 omp；`--broker-url` 接外部 Broker（`stop` 不停），`--no-broker` 禁用 Broker。返回 `{ok, session_name, session_id, block, baseline_users, state_file}` 及 `broker_*` 字段。 |
+| `start` | `tern-omp start --name <sess> --cwd <dir> [--prompt-file <file>] [--idle] [--state-dir …] [--window <key>] [--no-broker \| --broker-url <url> [--broker-token-file <file>]] [-- omp-args...]` | 未传 `--idle` 须给存在的 `--prompt-file`（`@<abs_file>` 传给 omp）。默认在 `127.0.0.1:0` 拉起专属 Broker 并经 `--afk-solver` + `OMP_AFK_SOLVER_TOKEN_FILE` 启动 omp；`--broker-url` 接外部 Broker（`stop` 不停），`--no-broker` 禁用 Broker。返回 `{ok, session_name, session_id, block, baseline_users, state_file}`，仅挂载 Broker 时附 `broker_*` 字段。 |
 | `send` | `tern-omp send <block> [<file> \| --prompt-file <file>] [--raw-paste] [--state-dir …] [--window <key>]` | 二选一必须给已存在的文件（禁传裸字符串）。先刷新 `baseline_users`；`<= 4096` 字节或 `--raw-paste` 时整段 `paste` + `Return`，更大文件改发短指令令 OMP 读绝对路径（`mode: "file_pointer"`）。 |
 | `broker` | `tern-omp broker --listen <host:port> [--token-env <VAR> \| --token-file <PATH>] [--state-file <PATH>] [--keepalive 15]` | 前台常驻 HTTP v1 ask Broker，仅跨机时手工在对端为每个会话起一个；非回环地址无 token 拒启（exit 2），启用 token 后错 Bearer 一律 `401`。 |
 | `answer` | Broker 模式：`tern-omp answer <askId> (--file <reply.md> \| --reply <text>) [--block <block> \| --broker-url <url> [--broker-token-file <file>]] [--then-wait <block>] [--timeout 1200] [--interval 5] [--settle 2] [--max-chars 12000] [--surface-lines 80] [--state-dir …] [--window <key>]`<br>表单模式（仅无 Broker 会话）：`tern-omp answer <block> [--option <1-based\|label>]... [--other <text>] [--text <text>] [--note <text>] [--answers-json <json>\|--answers-file <file>] [--tool-call-id <id>] [--verify-timeout 5] [--no-verify] [--dry-run] [--force] [--state-dir …] [--window <key>]` | 给 `--file`/`--reply` 即 Broker 模式：向 Broker 提交自然语言答复；无 `--then-wait` 返回 `{ok, mode: "broker", ask_id, status: "answered", broker_url}`，有 `--then-wait` 则接着等，输出与退出码同 `wait` 并附 `answered_ask_id`；失败 stderr JSON、exit 1。表单模式按 `HtmlFormModel` 键位应答 `blocked_ask` 并核验 `ask_cleared`（严禁手搓 `tern send keys`），挂 Broker 的会话直接拒绝。 |
@@ -103,7 +103,7 @@ BLOCK=$(printf '%s' "$START_JSON" | python3 -c 'import json,sys; print(json.load
 ## 4. 长程任务 10 条核心铁律
 
 1. **双权威源 + 四重判停门限（严禁 `tern wait --until idle=MS`）**
-   只采信 `tern inspect --json` 与 `omp_session_file` JSONL（挂载 Broker 时另以 Broker 待答队列判 `ask`）。判 `done` 必须同时满足四条件：(a) `exited == null` 且 `working == false` 连续稳定 `>= settle`（默认 2）次；(b) JSONL 的 `user_count > baseline_users`；(c) 末尾对话消息为 `role == "assistant"` 且 `stopReason in {"stop", "length", "error"}`（严格排除 TTSR 纠偏触发的 `"aborted"`、工具调用中的 `"toolUse"`，以及 `async-result` / 唤醒类 `omp-actual-terminal-notice` 刚注入但主代理尚未完成后续汇总的中间态）；(d) JSONL 中无未完结后台异步作业（覆盖 `details.async.state == "running"`、`omp-actual-terminal` PTY 已挂 `monitor`/`on_exit=wake` 或 `wait` 在途作业，以及 `--restore` 恢复的顶层 `subagent_reactivation`，并以 `session_exit`/`session_activation` 隔离跨进程旧账）。细则见参考文档第 1 节。
+   只采信 `tern inspect --json` 与 `omp_session_file` JSONL（挂载 Broker 时另以 Broker 待答队列判 `ask`）。判 `done` 必须同时满足四条件：(a) `exited == null` 且 `working == false` 连续稳定 `>= settle`（默认 2）次；(b) JSONL 的 `user_count > baseline_users`；(c) 末尾对话消息为 `role == "assistant"` 且 `stopReason in {"stop", "length"}`（严格排除 TTSR 纠偏触发的 `"aborted"`、工具调用中的 `"toolUse"`，以及 `async-result` / 唤醒类 `omp-actual-terminal-notice` 刚注入但主代理尚未完成后续汇总的中间态）；(d) JSONL 中无未完结后台异步作业（覆盖 `details.async.state == "running"`、`omp-actual-terminal` PTY 已挂 `monitor`/`on_exit=wake` 或 `wait` 在途作业，以及 `--restore` 恢复的顶层 `subagent_reactivation`，并以 `session_exit`/`session_activation` 隔离跨进程旧账）。细则见参考文档第 1 节。
 
 2. **状态外化与 `AGENTS.md` Prompt Cache 保鲜**
    波次状态、任务账本与调研/验收产物一律外化到 `/tmp/<run>/` 或专用 `TODO.md`。`AGENTS.md` 保持静态（最多在开局写一次 `<= 3` 行指针，或直接通过 `@prompt.md` 传入路径），**严禁在波次推进中反复修改 `AGENTS.md`** 以免击穿全员 Prompt Cache。并行 OMP 严禁同时写入同一份 `TODO.md`，由 L1 Coordinator 独占维护。
@@ -120,7 +120,7 @@ BLOCK=$(printf '%s' "$START_JSON" | python3 -c 'import json,sys; print(json.load
 
 6. **OMP 自治与零内部干涉原则**
    AGY / L2 Worker 只向 OMP 交付**目标、工作目录/范围边界与验收契约**，**绝不指定、限制或禁用 OMP 自身的 `subagent_swarm`、子代理（`task`/`flow`/`fork_task`）、`ask`、skills 或任何内部执行策略**。`tern-omp` 只在零侵入前提下观测 `working`、`pending_jobs` 与 Broker 待答 `ask`：
-   - OMP 运行 `subagent_swarm` 或后台测试/构建时会维持 `working: true` 并在 `pending_jobs` 暴露活跃作业，完成后自动唤醒主代理收口；单轮 `wait` 超时而作业健康推进时耐心续跑 `wait`，**严禁打断或要求 OMP 取消其内部子代理**。
+   - OMP 运行 `subagent_swarm` 或后台测试/构建时，即使 `working: false`，只要 `pending_jobs` 非空就不能判停；单轮 `wait` 超时而作业健康推进时耐心续跑 `wait`，**严禁打断或要求 OMP 取消其内部子代理**。
    - `ask` / `blocked_ask` 按 3.2 三级分流处置，Broker 走 `answer <askId> --file … --then-wait <BLOCK>`，无 Broker 走表单 `answer <BLOCK>`。
 
 7. **结构化回收优先，`timeout` 绝不等于 `done`**

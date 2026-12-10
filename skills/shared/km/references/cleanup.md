@@ -7,7 +7,7 @@ Core selection is in `../SKILL.md`; profile recovery is in `endpoints.md`.
 ## Inspect what occupies the host
 
 ```bash
-core=homelab   # the Core selected in ../SKILL.md (e.g. trading for trading-local)
+core=homelab   # the Core selected in ../SKILL.md; trading-local is one of its Servers
 km -p "$core" ls servers
 # Set server from that inventory.
 km -p "$core" ps -a -s "$server"
@@ -15,6 +15,8 @@ km -p "$core" ls stacks -a -s "$server" -f json
 ```
 
 Inspect mounts for relevant containers with `km -p "$core" inspect "$container" -s "$server" -m`. Include stopped containers and down Stacks: data and rollback images may still be needed. Use the Komodo Server UI/API's Docker artifact and disk-usage views to establish actual space use, references and cleanup candidates; a container listing alone is not a volume/image inventory. For a missing CLI read use `api.md`, not guessed commands or direct host mutation.
+
+Only Servers with a Periphery can be cleaned through Komodo; the Swarm worker `hl-disp-1` has none. On `oracle-a1` the oracle-iac GC timer already ages the image cache that disposable test stacks reuse, so a host-wide image prune there discards that cache as well.
 
 Record before-state disk usage, candidate names and known owners. For volumes, establish the data owner, recoverable backup and restore path. “Unreferenced by a container” does not mean “unneeded by a stopped/removed workload”. If ownership or backups cannot be established, do not delete that data.
 

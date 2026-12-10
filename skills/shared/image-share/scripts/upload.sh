@@ -35,8 +35,8 @@ Environment overrides:
 
 Default auth comes from the vctcn-edge OpenBao ops path
 (VCTCN_EDGE_ZERO721_RUNTIME_PASSWORD) through bao-exec, using the
-workstation OpenBao identity (BAO_ADDR, BAO_EXEC_AUTH and the approle
-files). The password and the token reach their consumers only through a
+workstation OpenBao identity (BAO_ADDR, BAO_EXEC_AUTH and its Keycloak
+client files). The password and the token reach their consumers only through a
 process environment or stdin: they never appear in argv, stdout or stderr.
 
 Stdout (success): https://img.237575.xyz/media/<key>

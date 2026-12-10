@@ -8,8 +8,8 @@ docker_auth accepts two accounts and signs a 900-second registry JWT with its RS
 
 | Username | Docker password | Granted actions | Primary caller |
 |---|---|---|---|
-| `sa-registry` | Keycloak access token minted via `client_credentials` (realm `registry`, client `registry`, `aud` includes `registry`) — never the client secret | `["pull", "push"]` | GARM CI build/push workflows and Komodo refreshed registry account |
-| `swarm-pull` | Static high-entropy read-only token stored in OpenBao `kv/mouriya-s-lab/vctcn-edge/runtime` (`REGISTRY_SWARM_PULL_TOKEN`), mirrored to `kv/mouriya-devops/homelab-tf/ops` (`registry_swarm_pull_token`); empty value rejects all logins | `["pull"]` | Docker Swarm nodes and cross-period rescheduling pulls |
+| `sa-registry` | Keycloak access token minted via `client_credentials` (realm `registry`, client `registry`, `aud` includes `registry`) — never the client secret | `["pull", "push"]` | GARM CI build/push workflows, and the refreshed Komodo account of single-host Compose Stacks |
+| `swarm-pull` | Static high-entropy read-only token stored in OpenBao `kv/mouriya-s-lab/vctcn-edge/runtime` (`REGISTRY_SWARM_PULL_TOKEN`), mirrored to `kv/mouriya-devops/homelab-tf/ops` (`registry_swarm_pull_token`); empty value rejects all logins | `["pull"]` | Swarm Stacks: deploys and cross-period rescheduling pulls |
 
 For `sa-registry`:
 
@@ -23,33 +23,31 @@ For `swarm-pull`, docker_auth compares the password against `REGISTRY_SWARM_PULL
 
 ## Network path from GARM runners and public DNS
 
-Public DNS (`pve-vctcn/apps/dns`) publishes `registry.237575.xyz` as dual-stack **gray-cloud** `A` + `AAAA` records pointing directly at vctcn (bypassing Cloudflare's 100 MB request-body cap while keeping IPv6 clients direct instead of NODATA).
+The registry is the `registry` Swarm Stack on `vctcn-swarm` (VM 186 `vctcn-crit-1`) and publishes no host port: vctcn-traefik terminates TLS with its Let's Encrypt certificate and routes `/` to `registry:5000` (900-second response-header and idle timeouts, no body limit) and `/auth` to `docker_auth:5001`. Public DNS (`pve-vctcn/apps/dns`) publishes `registry.237575.xyz` as dual-stack **gray-cloud** `A` + `AAAA` records pointing directly at vctcn (bypassing Cloudflare's 100 MB request-body cap while keeping IPv6 clients direct instead of NODATA): IPv4 `192.99.9.212`, DNATed by the vctcn host to VM 186, and IPv6 `2607:5300:60:3ad4::186`.
 
-Docker-capable runners resolve `registry.237575.xyz` to VM 182's mesh IP via `/etc/hosts`; VM 182's `registry-mesh-forward` (socat, Stack `mesh-forward` in `vctcn-edge`) passes TCP :443 through to NPM, which terminates TLS and routes `/v2/` to the registry and `/auth` to docker_auth. TLS and the `/auth` realm URL are identical to the public path. Outside the mesh (GitHub-hosted runners, off-mesh laptops) the name resolves publicly to the vctcn host over IPv4 or IPv6. The vctcn host hairpins `172.16.1.0/24` traffic for `192.99.9.212:80/443` back to NPM on CT 171, so the public path also works from inside vctcn; the pinned mesh path stays the default for both runner kinds.
+Docker-capable runners resolve `registry.237575.xyz` to `vctcn-crit-1`'s mesh IP via `/etc/hosts` (`registry-mesh-hosts.sh`), and peers in the NetBird CI groups get the same answer from the split-horizon zone; the NetBird policy `ci-to-prod-gateways` lets CI reach that address only on `:443`. TLS and the `/auth` realm URL are identical to the public path. Outside the mesh (GitHub-hosted runners, off-mesh laptops) the name resolves publicly to the vctcn host over IPv4 or IPv6.
 
-A push opens a burst of parallel connections at once (roughly one blob HEAD per layer). From the edge host (~180 ms RTT) those handshakes complete together, so the forwarder's listen queue must hold them: with socat's default backlog of 5 the VM 182 kernel reset most of them and edge pushes failed with `connection reset by peer` while auth had already succeeded (pve-vctcn#302, fixed with `backlog=1024`). Lowering `max-concurrent-uploads` does not help, because the HEAD checks are not bounded by it. If that error returns, check the listener first on VM 182: `ss -ltn 'sport = :443'` (Send-Q is the backlog) and `nstat -az TcpExtListenOverflows TcpExtTCPReqQFullDoCookies TcpOutRsts`.
+## Pull side (Komodo deploy)
 
-## Pull side (Komodo deploy & Swarm nodes)
+Komodo Periphery never uses a CI runner's login. homelab-komodo (`homelab-tf/komodo`, role `komodo-registry-account`) maintains two `DockerRegistryAccount` entries for `registry.237575.xyz` on the homelab Core, the only Core of the personal infrastructure:
 
-Komodo Periphery never uses a CI runner's login. The target Core's Komodo installation (`homelab-tf/komodo`, role `komodo-registry-account`) maintains two `DockerRegistryAccount` entries for `registry.237575.xyz`:
+- **`sa-registry`**: holds a `client_credentials` access token re-minted every 15 minutes by the Komodo Action `refresh-registry-237575-token` (shorter than the 1800-second lifetime), for single-host Compose Stacks.
+- **`swarm-pull`**: holds the static read-only `registry_swarm_pull_token` from OpenBao `ops` (no refresh Action), for Swarm Stacks, where a 30-minute OIDC token would expire before Swarm reschedules a task on another node.
 
-- **`sa-registry`**: holds a `client_credentials` access token re-minted every 15 minutes by the Komodo Action `refresh-registry-237575-token` (shorter than the 1800-second lifetime), for Compose deploys that use the refreshed account.
-- **`swarm-pull`**: holds the static read-only `registry_swarm_pull_token` from OpenBao `ops` (no refresh Action), for Docker Swarm services and cross-period node rescheduling where a 30-minute OIDC token would expire between deploys.
-
-The workload's Stack declaration binds the appropriate account:
+The workload's Stack declaration binds the account by its deployment plane:
 
 ```toml
 registry_provider = "registry.237575.xyz"
-registry_account = "swarm-pull" # or "sa-registry"
+registry_account = "swarm-pull" # Swarm Stack; "sa-registry" for a Compose Stack
 ```
 
-Only the primary homelab Core has these accounts provisioned by default. Deploying a private image to another Core (trading included) first needs that Core's Komodo installation to provision the account (and refresher if using `sa-registry`, via `iac-projects`). Before relying on a pull, check the account exists (and for `sa-registry`, that the refresher Action's last run succeeded).
+For a Swarm Stack the Core hands the account's token to the manager's Periphery, which deploys with `--with-registry-auth`; the nodes hold no registry login of their own and pull only from the registry, never building on the host. Before relying on a pull, check the account exists (and for `sa-registry`, that the refresher Action's last run succeeded).
 
 ## Telling failures apart
 
 | Symptom | Meaning | Where to look |
 |---|---|---|
-| `unauthorized: Auth failed` at login or on a later push/pull | `sa-registry` Keycloak token rejected (expired, wrong secret, unsynced repo secret, or audience/introspection broken) or `swarm-pull` static token mismatch/unset | token age vs `expires-in`; `KEYCLOAK_REGISTRY_CLIENT_SECRET` sync or `REGISTRY_SWARM_PULL_TOKEN` parity between `vctcn-edge/runtime` and `homelab-tf/ops`; `docker logs km-registry-docker_auth-1`; Keycloak `INTROSPECT_TOKEN_ERROR` |
+| `unauthorized: Auth failed` at login or on a later push/pull | `sa-registry` Keycloak token rejected (expired, wrong secret, unsynced repo secret, or audience/introspection broken) or `swarm-pull` static token mismatch/unset | token age vs `expires-in`; `KEYCLOAK_REGISTRY_CLIENT_SECRET` sync or `REGISTRY_SWARM_PULL_TOKEN` parity between `vctcn-edge/runtime` and `homelab-tf/ops`; `docker service logs registry_docker_auth` on `vctcn-crit-1`; Keycloak `INTROSPECT_TOKEN_ERROR` |
 | `401 UNAUTHORIZED` / `denied` / `403` on push or unknown user | docker_auth ACL or username rejection (`sa-registry` grants `["pull", "push"]`; `swarm-pull` grants `["pull"]` only; no `delete`/`*`; other usernames return `401`) | username used at login (`swarm-pull` cannot push) and requested scope |
-| `connection reset by peer` / EOF to the registry IP | transport, not auth; login and token issuance already succeeded | runner kind (resident vs edge); VM 182 mesh-forward backlog and listen-overflow counters (see Network path); then NPM logs |
-| Deploy pull fails, CI pull works | target Core's registry account, refresher (`sa-registry`), or static token parity (`swarm-pull`) | Core `DockerRegistryAccount`, refresher Action history, OpenBao token parity, Stack `registry_account` binding |
+| `connection reset by peer` / EOF / timeout to the registry IP | transport, not auth; login and token issuance already succeeded | runner kind and the peer it leaves through; the pinned or resolved address (`vctcn-crit-1`); the NetBird policy for `:443`; `docker service logs vctcn-traefik_traefik` on `vctcn-crit-1` |
+| Deploy pull fails, CI pull works | the Core's registry account, refresher (`sa-registry`), static token parity (`swarm-pull`), or the account the Stack binds for its plane | Core `DockerRegistryAccount`, refresher Action history, OpenBao token parity, Stack `registry_account` binding |

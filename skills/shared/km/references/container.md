@@ -1,6 +1,8 @@
 # Containers and Periphery Servers
 
-Core selection and `-p` are in `../SKILL.md`; profile problems are in `endpoints.md`. Server and container names are scoped to their Core. Homelab's `Local` is homelab-app1 / VM 110 and `browser` is VM 104; rediscover rather than reusing those names on another Core. Trust Server names and status only after a fresh `ls servers` (or REST `ListServers`) on that Core.
+Core selection, `-p` and the deployment targets are in `../SKILL.md`; profile problems are in `endpoints.md`. Server and container names are scoped to their Core. On `homelab`, `Local` is homelab-app1 / VM 110; the Swarm managers are the Servers `hl-crit-1`, `oracle-a1` and `vctcn-crit-1`; the single-host Servers are `omv`, `trading-local` and `vctcn-registry`. Rediscover rather than reusing those names on another Core. Trust Server names and status only after a fresh `ls servers` (or REST `ListServers`) on that Core.
+
+A Swarm service's containers are tasks that Swarm places by node label and replaces on its own; the Swarm worker `hl-disp-1` has no Periphery, so its tasks are not visible to `ps`. Inspect and operate Swarm services through their Stack (`stack.md`); the container operations below are for Compose Stack containers and bounded interventions on a manager's task.
 
 ## Locate the container and its parent
 
