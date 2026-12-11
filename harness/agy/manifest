@@ -46,7 +46,12 @@ ssot-write-contract
 ssot-write-deploy
 ssot-write-level
 tern
+tern-omp-ask
 tern-omp-lead
+tern-omp-observability
+tern-omp-recovery
+tern-omp-session
+tern-omp-team
 tern-orchestration
 test-audit
 test-model-replay
