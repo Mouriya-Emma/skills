@@ -92,7 +92,6 @@ describe("repository", () => {
         .map((name) => ({ layer: layer.name, name })),
     );
   const repoNames = new Set(repoSkills.map((skill) => skill.name));
-  const thirdParty = [...new Set(everyManifest)].filter((name) => !repoNames.has(name));
   const skillDirs: Readonly<Record<"omp" | "claude" | AgySection, string>> = {
     omp: join(".local", "state", "agent-skills", "omp", "skills"),
     claude: join(".claude", "skills"),
@@ -115,15 +114,17 @@ describe("repository", () => {
 
   beforeAll(() => {
     home = mkdtempSync("/tmp/skills-sync-home-");
-    for (const name of thirdParty) {
-      writeTree(home, join(".agents", "skills", name, "SKILL.md"), `---\nname: ${name}\ndescription: stub\n---\n`);
-    }
     run = sync(REPO, home);
   });
 
   afterAll(() => removeTree(home));
 
   test("rules and manifests validate and sync succeeds", () => expectOk(run));
+
+  test("every manifest entry is a repository skill", () => {
+    const external = [...new Set(everyManifest)].filter((name) => !repoNames.has(name));
+    expect(external).toEqual([]);
+  });
 
   test("each harness exposes exactly the skills its manifest lists", () => {
     expectOk(run);
@@ -235,16 +236,34 @@ describe("skills-sync", () => {
     }
   });
 
-  test("an oversized third-party skill is still linked for AGY and reported as a warning", () => {
-    const repo = fixtureRepo({ "harness/agy/manifest": "[common]\nalpha\nbig\n" });
+  test("a manifest skill present only in ~/.agents/skills is rejected without writing", () => {
+    const repo = fixtureRepo({ "harness/agy/manifest": "[common]\nalpha\nexternal\n" });
     const home = scratchDir("home");
-    writeTree(home, ".agents/skills/big/SKILL.md", `---\nname: big\ndescription: vendor\n---\n${"x".repeat(AGY_SKILL_LIMIT + 1)}`);
+    writeTree(home, ".agents/skills/external/SKILL.md", "---\nname: external\ndescription: vendor\n---\n");
     const run = sync(repo, home);
-    expectOk(run);
-    expect(run.out).toContain(`skills-sync: warning: ${join(home, ".agents", "skills", "big")}/SKILL.md: body is ${AGY_SKILL_LIMIT + 1} bytes`);
-    expect(readlinkSync(join(home, ".gemini", "config", "plugins", "agent-skills", "skills", "big"))).toBe(
-      join(home, ".agents", "skills", "big"),
-    );
+    expect(run.code).toBe(1);
+    expect(run.out).toContain("skill external not found");
+    expect(readdirSync(home)).toEqual([".agents"]);
+  });
+
+  test("external symlinks to ~/.agents/skills survive in shared dirs and are cleaned in exclusive dirs", () => {
+    const repo = fixtureRepo();
+    const home = scratchDir("home");
+    writeTree(home, ".agents/skills/ext/SKILL.md", "---\nname: ext\ndescription: vendor\n---\n");
+    const extTarget = join(home, ".agents", "skills", "ext");
+    const claudeSkills = join(home, ".claude", "skills");
+    const ompSkills = join(home, ".local", "state", "agent-skills", "omp", "skills");
+    const agyPluginSkills = join(home, ".gemini", "config", "plugins", "agent-skills", "skills");
+    for (const dir of [claudeSkills, ompSkills, agyPluginSkills]) {
+      mkdirSync(dir, { recursive: true });
+      symlinkSync(extTarget, join(dir, "ext"));
+    }
+    expectOk(sync(repo, home));
+    expect(readlinkSync(join(claudeSkills, "ext"))).toBe(extTarget);
+    expect(lstatSync(join(ompSkills, "ext"), { throwIfNoEntry: false })).toBeUndefined();
+    expect(lstatSync(join(agyPluginSkills, "ext"), { throwIfNoEntry: false })).toBeUndefined();
+    expect(readlinkSync(join(ompSkills, "alpha"))).toBe(join(repo, "skills", "shared", "alpha"));
+    expect(readlinkSync(join(agyPluginSkills, "alpha"))).toBe(join(repo, "skills", "shared", "alpha"));
   });
 
   test("home-anchored and relative paths of one place render to a single AGY glob", () => {
