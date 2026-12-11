@@ -14,9 +14,9 @@
 
 1. 部署克隆 `~/.local/share/agent-skills/repo` 不存在时，先 `git clone https://github.com/Mouriya-Emma/skills.git ~/.local/share/agent-skills/repo`。部署克隆只跟随 `origin/main`，不在里面改文件。
 2. 运行 `~/.local/share/agent-skills/repo/bin/skills-sync`。它先把部署克隆快进到 `origin/main`，再生成三端的 skill 软链和 rule；校验不通过时报错退出，不写任何文件，按报错修改源文件后重新提交。
-3. 核对：受影响的 skill 在目标 harness 的 skill 目录里是指向部署克隆的软链，生成的 rule 与源一致；清单里没有的 skill 不出现在该 harness 中。
+3. 核对：受影响的本仓库 skill 在目标 harness 的 skill 目录里是指向部署克隆的软链，生成的 rule 与源一致；清单里没有的本仓库 skill 不出现在该 harness 中。
 
-本仓库自有的 skill 不经 `npx skills` 安装。第三方 skill 仍由 `npx skills add/update <name> -g -y` 安装到 `~/.agents/skills/`，之后立即运行 `skills-sync`；它是否暴露给某个 harness，由 `harness/<harness>/manifest` 决定。
+本仓库与 `bin/skills-sync` 只管理本仓库自有的 skill 和 rule，不经 `npx skills` 安装，也不管理 `~/.agents/skills/` 里的外部 skill；外部 skill 由 `npx skills` 或各自安装器独立维护并由各 harness 原生发现。
 
 ## 本地自测
 

@@ -56,7 +56,6 @@ const problem = (message: string): undefined => {
   problems.push(message);
   return undefined;
 };
-const warnings: string[] = [];
 
 const usageExit = (message: string): never => {
   console.error(`skills-sync: ${message}\n${USAGE}`);
@@ -402,7 +401,6 @@ const resolveSkill = (opts: Options, name: string, layers: readonly string[], ma
   const candidates = [
     ...layers.map((layer) => join(opts.repo, "skills", layer, name)),
     join(opts.repo, "skills", "shared", name),
-    join(opts.home, ".agents", "skills", name),
   ];
   return (
     candidates.find((dir) => existsSync(join(dir, "SKILL.md"))) ??
@@ -415,14 +413,13 @@ const agySkillBodyBytes = (dir: string): number => {
   return Buffer.byteLength((splitFrontmatter(text)?.body ?? text).trim(), "utf8");
 };
 
-const checkAgySkillSizes = (opts: Options, exposed: readonly ReadonlyMap<string, string>[]): void => {
-  const repoSkills = `${join(opts.repo, "skills")}/`;
+const checkAgySkillSizes = (exposed: readonly ReadonlyMap<string, string>[]): void => {
   for (const source of new Set(exposed.flatMap((links) => [...links.values()]))) {
     const bytes = agySkillBodyBytes(source);
     if (bytes <= AGY_SKILL_LIMIT) continue;
-    const message = `${source}/SKILL.md: body is ${bytes} bytes; AGY truncates skill bodies past ${AGY_SKILL_LIMIT} bytes when the skill is invoked`;
-    if (source.startsWith(repoSkills)) problem(`${message}; move reference material into references/`);
-    else warnings.push(message);
+    problem(
+      `${source}/SKILL.md: body is ${bytes} bytes; AGY truncates skill bodies past ${AGY_SKILL_LIMIT} bytes when the skill is invoked; move reference material into references/`,
+    );
   }
 };
 
@@ -435,7 +432,7 @@ const realpathOrUndefined = (path: string): string | undefined => {
 };
 
 const managedRoots = (opts: Options): readonly string[] => {
-  const roots = [opts.repo, join(opts.home, ".local", "share", "agent-skills", "repo"), join(opts.home, ".agents", "skills")];
+  const roots = [opts.repo, join(opts.home, ".local", "share", "agent-skills", "repo")];
   return [...new Set(roots.flatMap((root) => [root, realpathOrUndefined(root) ?? root]))].map((root) => `${root}/`);
 };
 
@@ -451,10 +448,11 @@ const planLinks = (
   dir: string,
   desired: ReadonlyMap<string, string>,
   roots: readonly string[],
+  exclusive: boolean,
 ): LinkPlan => {
   const ops: LinkOp[] = [];
   const entries = existsSync(dir) ? readdirSync(dir) : [];
-  const isManaged = (target: string): boolean => roots.some((root) => target.startsWith(root));
+  const isManaged = (target: string): boolean => exclusive || roots.some((root) => target.startsWith(root));
   for (const name of entries) {
     const path = join(dir, name);
     const link = lstatSync(path).isSymbolicLink() ? resolve(dir, readlinkSync(path)) : undefined;
@@ -601,19 +599,21 @@ const main = (): void => {
     cli: agyLinksOf("cli"),
     acp: agyLinksOf("acp"),
   };
-  checkAgySkillSizes(opts, Object.values(agyLinks));
+  checkAgySkillSizes(Object.values(agyLinks));
   const linkPlans: readonly LinkPlan[] = [
     planLinks(
       "omp",
       join(stateRoot, "omp", "skills"),
       desiredLinks(opts, parseManifest(ompManifest, false).get("") ?? [], ["omp"], ompManifest),
       roots,
+      true,
     ),
     planLinks(
       "claude",
       join(home, ".claude", "skills"),
       desiredLinks(opts, parseManifest(claudeManifest, false).get("") ?? [], ["claude"], claudeManifest),
       roots,
+      false,
     ),
     ...AGY_SECTIONS.map((section) =>
       planLinks(
@@ -621,6 +621,7 @@ const main = (): void => {
         agyDirs[section].dir,
         agyLinks[section],
         roots,
+        section === "common",
       ),
     ),
   ];
@@ -653,7 +654,6 @@ const main = (): void => {
     );
   }
   if (claudeMd !== undefined) console.log(`claude CLAUDE.md -> ${claudeMd.target}`);
-  for (const message of warnings) console.warn(`skills-sync: warning: ${message}`);
 };
 
 main();
