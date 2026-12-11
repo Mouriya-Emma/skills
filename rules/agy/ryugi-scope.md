@@ -1,6 +1,5 @@
 ---
 alwaysApply: true
-harnesses: [omp, agy]
 ---
 
 # Ryugi 不做架构设计文档
