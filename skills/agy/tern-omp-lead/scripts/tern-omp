@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 from collections import namedtuple
+from datetime import datetime, timezone
 import hmac
 from html.parser import HTMLParser
 import http.client
@@ -43,6 +44,7 @@ BROKER_STOP_TIMEOUT_SEC = 5.0
 BROKER_DOWN_STREAK = 2
 BROKER_PENDING_WAIT_MAX_SEC = 60.0
 BROKER_MAX_BODY_BYTES = 32 * 1024 * 1024
+HEALTHY_STALL_THRESHOLD_SEC = 300.0
 
 BrokerReply = namedtuple("BrokerReply", "status body error")
 BrokerProbe = namedtuple("BrokerProbe", "alive pending error")
@@ -1001,6 +1003,30 @@ def compute_state(pane, parsed, baseline_users, probe=None):
 
 def utc_now_iso():
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def parse_event_age_sec(ts_value):
+    if ts_value is None:
+        return None
+    if isinstance(ts_value, (int, float)) and not isinstance(ts_value, bool):
+        epoch = float(ts_value)
+        if epoch > 1e12:
+            epoch /= 1000.0
+        return max(0.0, time.time() - epoch)
+    if isinstance(ts_value, str):
+        raw = ts_value.strip()
+        if not raw:
+            return None
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max(0.0, time.time() - dt.timestamp())
+    return None
 
 
 def optional_str(value):
@@ -3090,9 +3116,17 @@ def run_wait(block_str, args):
     elapsed_sec = round(time.monotonic() - started, 2)
     if broker is not None and probe is None:
         probe = probe_broker(broker)
+    working_now = bool(last_pane.get("working", False)) if last_pane else False
+    stalled_sec = parse_event_age_sec(last_parsed["last_event_at"]) if status == "timeout" else None
+    healthy_timeout = (
+        status == "timeout"
+        and working_now
+        and stalled_sec is not None
+        and stalled_sec < HEALTHY_STALL_THRESHOLD_SEC
+    )
     assistant_text = (
         ""
-        if status in ("provider_refusal", "assistant_error")
+        if status in ("provider_refusal", "assistant_error") or healthy_timeout
         else last_parsed["last_assistant_text"]
     )
     blocked_ask, jsonl_asks = jsonl_asks_view(last_parsed, broker, probe)
@@ -3104,7 +3138,7 @@ def run_wait(block_str, args):
         "elapsed_sec": elapsed_sec,
         "omp_session_file": last_sfile or None,
         "exited": last_pane.get("exited") if last_pane else None,
-        "working": bool(last_pane.get("working", False)) if last_pane else False,
+        "working": working_now,
         "quiet_ms": last_pane.get("quiet_ms") if last_pane else None,
         "user_count": last_parsed["user_count"],
         "baseline_users": baseline_users,
@@ -3115,6 +3149,9 @@ def run_wait(block_str, args):
         "blocked_ask": blocked_ask,
         "last_assistant_text": assistant_text,
     }
+    if status == "timeout":
+        result["healthy"] = healthy_timeout
+        result["stalled_sec"] = round(stalled_sec, 1) if stalled_sec is not None else None
     if status == "ask":
         result.update(ask_public(probe.pending[0]))
         result["pending_count"] = len(probe.pending)
@@ -3130,7 +3167,7 @@ def run_wait(block_str, args):
     if status == "inspect_failed" and last_err:
         result["error"] = last_err
 
-    need_diagnostics = status != "ask" and (
+    need_diagnostics = status != "ask" and not healthy_timeout and (
         status
         in (
             "timeout",
@@ -3313,12 +3350,138 @@ def cmd_stop(args):
     emit_json(result)
 
 
+def cmd_ls(args):
+    data, inspect_ok, err = inspect_all(window=args.window)
+    if not inspect_ok:
+        fail_json(f"tern inspect failed: {err}", code=2, extra={"status": "inspect_failed"})
+
+    sessions = []
+    tracked_blocks = set()
+    referenced_broker_files = set()
+    candidate_broker_files = []
+
+    if os.path.isdir(args.state_dir):
+        for name in sorted(os.listdir(args.state_dir)):
+            full_path = os.path.join(args.state_dir, name)
+            if not os.path.isfile(full_path):
+                continue
+            if name.endswith(".broker.json") or name.endswith(".token") or name.endswith(".broker.log"):
+                candidate_broker_files.append(full_path)
+                continue
+            if not name.endswith(".json"):
+                continue
+            state = load_json_file(full_path)
+            if not state:
+                continue
+            block_str = str(state.get("block") or name[:-5])
+            tracked_blocks.add(block_str)
+            broker = broker_from_state(state)
+            if broker is not None:
+                for field in BROKER_FILE_FIELDS:
+                    ref = broker.get(field)
+                    if isinstance(ref, str) and ref:
+                        referenced_broker_files.add(os.path.abspath(ref))
+            pane = find_pane_in_inspect(data, block_str)
+            probe = probe_broker(broker) if broker is not None else None
+            if pane is None:
+                present = False
+                computed = "gone"
+                working = False
+                exited = None
+                pending_jobs_count = 0
+                last_event_at = None
+                cwd = state.get("cwd")
+            else:
+                present = True
+                omp_session_file = pane.get("omp_session_file") or None
+                parsed = parse_session_jsonl(omp_session_file)
+                computed = compute_state(
+                    pane,
+                    parsed,
+                    int(state.get("baseline_users", 0)),
+                    probe,
+                )
+                working = bool(pane.get("working", False))
+                exited = pane.get("exited")
+                pending_jobs_count = len(parsed["pending_jobs"])
+                last_event_at = parsed["last_event_at"]
+                cwd = pane.get("cwd") or state.get("cwd")
+            entry = {
+                "block": block_str,
+                "session_name": state.get("session_name"),
+                "session_id": state.get("session_id"),
+                "cwd": cwd,
+                "present": present,
+                "state": computed,
+                "working": working,
+                "exited": exited,
+                "pending_jobs_count": pending_jobs_count,
+                "last_event_at": last_event_at,
+                "state_file": full_path,
+            }
+            if broker is not None:
+                entry["broker_url"] = broker["url"]
+                entry["broker_owned"] = bool(broker.get("owned"))
+                entry["broker_alive"] = probe.alive
+                entry["broker_pending_count"] = len(probe.pending) if probe.alive else 0
+                if not probe.alive:
+                    entry["broker_error"] = probe.error
+            sessions.append(entry)
+
+    orphan_broker_files = [
+        path for path in candidate_broker_files
+        if os.path.abspath(path) not in referenced_broker_files
+    ]
+    untracked_omp_panes = []
+    for pane in data.get("panes") or []:
+        if not isinstance(pane, dict):
+            continue
+        pid = pane.get("pane")
+        if pid is None:
+            pid = pane.get("block")
+        if pid is None or str(pid) in tracked_blocks:
+            continue
+        if not pane.get("omp_session_file"):
+            continue
+        untracked_omp_panes.append(
+            {
+                "block": str(pid),
+                "title": pane.get("title"),
+                "cwd": pane.get("cwd"),
+                "working": bool(pane.get("working", False)),
+                "exited": pane.get("exited"),
+            }
+        )
+
+    active_count = sum(1 for item in sessions if item["present"] and item["exited"] is None)
+    gone_count = sum(1 for item in sessions if not item["present"])
+    emit_json(
+        {
+            "ok": True,
+            "state_dir": args.state_dir,
+            "total": len(sessions),
+            "active_count": active_count,
+            "gone_count": gone_count,
+            "sessions": sessions,
+            "orphan_broker_files": orphan_broker_files,
+            "untracked_omp_panes": untracked_omp_panes,
+        }
+    )
+
+
 def add_wait_arguments(parser):
     parser.add_argument("--timeout", type=float, default=1200.0, help="Max wait seconds")
     parser.add_argument("--interval", type=float, default=5.0, help="Poll interval seconds")
     parser.add_argument("--settle", type=int, default=2, help="Consecutive idle checks required")
     parser.add_argument("--max-chars", type=int, default=12000, help="Tail chars of assistant text")
-    parser.add_argument("--surface-lines", type=int, default=80, help="Tail lines on diagnostics")
+    parser.add_argument(
+        "--surface-lines",
+        "--lines",
+        dest="surface_lines",
+        type=int,
+        default=80,
+        help="Tail lines on diagnostics",
+    )
 
 
 def build_parser():
@@ -3326,6 +3489,8 @@ def build_parser():
         prog="tern-omp",
         description="Manage OMP sessions inside Tern with an HTTP ask broker and dual-source JSONL status tracking.",
     )
+    parser.add_argument("--state-dir", dest="global_state_dir", default=None, help="State directory")
+    parser.add_argument("--window", dest="global_window", default=None, help="Target Tern window key")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_start = sub.add_parser(
@@ -3336,7 +3501,7 @@ def build_parser():
     p_start.add_argument("--cwd", required=True, help="Working directory for omp")
     p_start.add_argument("--prompt-file", default=None, help="Prompt file passed via @file")
     p_start.add_argument("--idle", action="store_true", help="Start omp without initial prompt")
-    p_start.add_argument("--state-dir", default=DEFAULT_STATE_DIR, help="State directory")
+    p_start.add_argument("--state-dir", default=None, help="State directory")
     p_start.add_argument("--window", default=None, help="Target Tern window key")
     p_start.add_argument(
         "--no-broker",
@@ -3361,7 +3526,7 @@ def build_parser():
     p_send.add_argument("file", nargs="?", default=None, help="Prompt file path")
     p_send.add_argument("--prompt-file", dest="prompt_file", default=None, help="Prompt file path")
     p_send.add_argument("--raw-paste", action="store_true", help="Always paste full file content")
-    p_send.add_argument("--state-dir", default=DEFAULT_STATE_DIR, help="State directory")
+    p_send.add_argument("--state-dir", default=None, help="State directory")
     p_send.add_argument("--window", default=None, help="Target Tern window key")
     p_send.set_defaults(func=cmd_send)
 
@@ -3452,13 +3617,13 @@ def build_parser():
         action="store_true",
         help="Allow answering while working=true and quiet_ms < 5000",
     )
-    p_answer.add_argument("--state-dir", default=DEFAULT_STATE_DIR, help="State directory")
+    p_answer.add_argument("--state-dir", default=None, help="State directory")
     p_answer.add_argument("--window", default=None, help="Target Tern window key")
     p_answer.set_defaults(func=cmd_answer, baseline_users=None)
 
     p_status = sub.add_parser("status", help="Inspect non-blocking omp block status")
     p_status.add_argument("block", help="Target Tern block id")
-    p_status.add_argument("--state-dir", default=DEFAULT_STATE_DIR, help="State directory")
+    p_status.add_argument("--state-dir", default=None, help="State directory")
     p_status.add_argument("--window", default=None, help="Target Tern window key")
     p_status.set_defaults(func=cmd_status)
 
@@ -3469,16 +3634,23 @@ def build_parser():
     p_wait.add_argument("block", help="Target Tern block id")
     add_wait_arguments(p_wait)
     p_wait.add_argument("--baseline-users", type=int, default=None, help="Override baseline user count")
-    p_wait.add_argument("--state-dir", default=DEFAULT_STATE_DIR, help="State directory")
+    p_wait.add_argument("--state-dir", default=None, help="State directory")
     p_wait.add_argument("--window", default=None, help="Target Tern window key")
     p_wait.set_defaults(func=cmd_wait)
 
     p_read = sub.add_parser("read", help="Read structured assistant output and surface tail")
     p_read.add_argument("block", help="Target Tern block id")
     p_read.add_argument("--max-chars", type=int, default=16000, help="Tail chars of assistant text")
-    p_read.add_argument("--surface-lines", type=int, default=80, help="Tail lines of surface")
+    p_read.add_argument(
+        "--surface-lines",
+        "--lines",
+        dest="surface_lines",
+        type=int,
+        default=80,
+        help="Tail lines of surface",
+    )
     p_read.add_argument("--no-surface", action="store_true", help="Omit tern capture surface tail")
-    p_read.add_argument("--state-dir", default=DEFAULT_STATE_DIR, help="State directory")
+    p_read.add_argument("--state-dir", default=None, help="State directory")
     p_read.add_argument("--window", default=None, help="Target Tern window key")
     p_read.set_defaults(func=cmd_read)
 
@@ -3486,9 +3658,18 @@ def build_parser():
     p_stop.add_argument("block", help="Target Tern block id")
     p_stop.add_argument("--force", action="store_true", help="Force stop even while active")
     p_stop.add_argument("--kill-session", action="store_true", help="Kill entire session")
-    p_stop.add_argument("--state-dir", default=DEFAULT_STATE_DIR, help="State directory")
+    p_stop.add_argument("--state-dir", default=None, help="State directory")
     p_stop.add_argument("--window", default=None, help="Target Tern window key")
     p_stop.set_defaults(func=cmd_stop)
+
+    p_ls = sub.add_parser(
+        "ls",
+        aliases=["list"],
+        help="List tracked omp sessions and broker status in state-dir",
+    )
+    p_ls.add_argument("--state-dir", default=None, help="State directory")
+    p_ls.add_argument("--window", default=None, help="Target Tern window key")
+    p_ls.set_defaults(func=cmd_ls)
 
     return parser
 
@@ -3496,6 +3677,14 @@ def build_parser():
 def main():
     parser = build_parser()
     args = parser.parse_args()
+    if args.command != "broker":
+        args.state_dir = (
+            args.state_dir
+            or args.global_state_dir
+            or os.environ.get("TERN_OMP_STATE_DIR")
+            or DEFAULT_STATE_DIR
+        )
+        args.window = args.window if args.window is not None else args.global_window
     args.func(args)
 
 
