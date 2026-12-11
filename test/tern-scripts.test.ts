@@ -2871,4 +2871,131 @@ describe("tern-omp broker", () => {
     expect(ansRes.code).toBe(0);
     expect(parseJson(ansRes.stdout)).toMatchObject({ ok: true, ask_cleared: true, toolCallId: "ask-legacy-1" });
   });
+
+  test("healthy wait timeout returns compact heartbeat without surface_tail while stale timeout keeps diagnostics", () => {
+    const h = createHarness();
+    const freshFile = join(h.dir, "wait-healthy-timeout.jsonl");
+    const freshTs = new Date().toISOString();
+    writeFileSync(
+      freshFile,
+      jsonl(
+        { ...userMsg("long build"), timestamp: freshTs },
+        { ...assistantMsg("stop", "earlier reply that should not bloat heartbeat"), timestamp: freshTs },
+        { ...assistantToolUse([{ id: "tc-h-1", name: "bash" }]), timestamp: freshTs },
+      ),
+    );
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "127", working: true, quiet_ms: 200, omp_session_file: freshFile }] } },
+      ],
+      process_response: { pid: 9901, name: "cargo" },
+      capture_response: { text: "verbose build output" },
+    });
+
+    const healthyRes = runCmd(
+      [TERN_OMP_SCRIPT, "wait", "127", "--interval", "0.01", "--settle", "2", "--timeout", "0.05", "--state-dir", h.stateDir],
+      h.env,
+    );
+    expect(healthyRes.code).toBe(124);
+    const healthyOut = parseJson(healthyRes.stdout);
+    expect(healthyOut.status).toBe("timeout");
+    expect(healthyOut.healthy).toBe(true);
+    expect(typeof healthyOut.stalled_sec).toBe("number");
+    expect((healthyOut.stalled_sec as number) < 300).toBe(true);
+    expect(healthyOut.last_assistant_text).toBe("");
+    expect(healthyOut.surface_tail).toBeUndefined();
+    expect(healthyOut.foreground_process).toBeUndefined();
+
+    const staleFile = join(h.dir, "wait-stale-timeout.jsonl");
+    const staleTs = new Date(Date.now() - 600_000).toISOString();
+    writeFileSync(staleFile, jsonl({ ...userMsg("stalled task"), timestamp: staleTs }));
+    h.setTernConfig({
+      inspect_steps: [
+        { response: { panes: [{ pane: "128", working: true, quiet_ms: 600000, omp_session_file: staleFile }] } },
+      ],
+      process_response: { pid: 9902, name: "pytest" },
+      capture_response: { text: "stuck waiting for lock" },
+    });
+
+    const staleRes = runCmd(
+      [TERN_OMP_SCRIPT, "wait", "128", "--interval", "0.01", "--settle", "2", "--timeout", "0.05", "--state-dir", h.stateDir],
+      h.env,
+    );
+    expect(staleRes.code).toBe(124);
+    const staleOut = parseJson(staleRes.stdout);
+    expect(staleOut.status).toBe("timeout");
+    expect(staleOut.healthy).toBe(false);
+    expect((staleOut.stalled_sec as number) >= 300).toBe(true);
+    expect(staleOut.surface_tail).toBe("stuck waiting for lock");
+    expect(staleOut.foreground_process).toEqual({ pid: 9902, name: "pytest" });
+  });
+
+  test("global --state-dir before subcommand, TERN_OMP_STATE_DIR env, --lines alias, and ls/list subcommand work", () => {
+    const h = createHarness();
+    const sfile = join(h.dir, "ls-active.jsonl");
+    writeFileSync(sfile, jsonl(userMsg("work"), assistantToolUse([{ id: "tc-ls-1", name: "bash" }])));
+    writeFileSync(
+      join(h.stateDir, "129.json"),
+      JSON.stringify({
+        block: "129",
+        session_name: "w-active",
+        session_id: "sess-129",
+        cwd: h.dir,
+        baseline_users: 0,
+      }),
+    );
+    writeFileSync(
+      join(h.stateDir, "130.json"),
+      JSON.stringify({
+        block: "130",
+        session_name: "w-gone",
+        session_id: "sess-130",
+        cwd: h.dir,
+        baseline_users: 0,
+      }),
+    );
+    const orphanBrokerFile = join(h.stateDir, "stale-12345678.broker.json");
+    writeFileSync(orphanBrokerFile, JSON.stringify({ url: "http://127.0.0.1:9999" }));
+
+    h.setTernConfig({
+      inspect_steps: [
+        {
+          response: {
+            panes: [
+              { pane: "129", title: "w-active", cwd: h.dir, working: true, exited: null, quiet_ms: 50, omp_session_file: sfile },
+              { pane: "131", title: "untracked", cwd: h.dir, working: false, exited: null, quiet_ms: 50, omp_session_file: sfile },
+            ],
+          },
+        },
+      ],
+      capture_response: { text: "line 1\nline 2" },
+    });
+
+    const beforeSubRes = runCmd([TERN_OMP_SCRIPT, "--state-dir", h.stateDir, "status", "129"], h.env);
+    expect(beforeSubRes.code).toBe(0);
+    expect(parseJson(beforeSubRes.stdout)).toMatchObject({ ok: true, block: "129", state: "working" });
+
+    const envRes = runCmd(
+      [TERN_OMP_SCRIPT, "read", "129", "--lines", "25"],
+      { ...h.env, TERN_OMP_STATE_DIR: h.stateDir },
+    );
+    expect(envRes.code).toBe(0);
+    expect(parseJson(envRes.stdout)).toMatchObject({ ok: true, block: "129", surface_tail: "line 1\nline 2" });
+
+    const lsRes = runCmd([TERN_OMP_SCRIPT, "--state-dir", h.stateDir, "ls"], h.env);
+    expect(lsRes.code).toBe(0);
+    const lsOut = parseJson(lsRes.stdout);
+    expect(lsOut).toMatchObject({
+      ok: true,
+      total: 2,
+      active_count: 1,
+      gone_count: 1,
+      orphan_broker_files: [orphanBrokerFile],
+    });
+    expect((lsOut.untracked_omp_panes as Array<{ block: string }>).map((p) => p.block)).toEqual(["131"]);
+
+    const listAliasRes = runCmd([TERN_OMP_SCRIPT, "list", "--state-dir", h.stateDir], h.env);
+    expect(listAliasRes.code).toBe(0);
+    expect(parseJson(listAliasRes.stdout)).toMatchObject({ ok: true, total: 2, active_count: 1 });
+  });
 });
