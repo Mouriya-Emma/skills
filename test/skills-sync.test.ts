@@ -293,4 +293,69 @@ describe("skills-sync", () => {
     expect(readdirSync(home)).toEqual([".claude"]);
     expect(readdirSync(skills)).toEqual([]);
   });
+
+  test("omp TTSR rules support question-only, astCondition, globs, interruptMode and repeatMode", () => {
+    const repo = fixtureRepo({
+      "rules/omp/judged.md": [
+        "---",
+        'question: "Does the reply omit verification?"',
+        'scope: "text"',
+        'agents: "main"',
+        'repeatMode: "after-gap"',
+        "---",
+        "Check verification.",
+        "",
+      ].join("\n"),
+      "rules/omp/ast.md": [
+        "---",
+        'astCondition: ["($X as { $$$B }).$P"]',
+        'scope: "tool:edit(*.ts)"',
+        'globs: ["**/*.ts"]',
+        'interruptMode: "never"',
+        'repeatMode: "always"',
+        "---",
+        "Avoid inline cast access.",
+        "",
+      ].join("\n"),
+    });
+    const home = scratchDir("home");
+    expectOk(sync(repo, home));
+    const ompRulesDir = join(home, ".local", "state", "agent-skills", "omp", "rules");
+    expect(readdirSync(ompRulesDir).sort()).toEqual(["ast.md", "judged.md"]);
+  });
+
+  test.each([
+    {
+      label: "invalid condition regex",
+      frontmatter: 'condition: "[unclosed"\nscope: "text"',
+      expected: "invalid condition regex",
+    },
+    {
+      label: "invalid interruptMode",
+      frontmatter: 'condition: "foo"\ninterruptMode: "sometimes"',
+      expected: "interruptMode must be one of",
+    },
+    {
+      label: "invalid repeatMode",
+      frontmatter: 'condition: "foo"\nrepeatMode: "twice"',
+      expected: "repeatMode must be one of",
+    },
+    {
+      label: "mixing alwaysApply and question",
+      frontmatter: 'alwaysApply: true\nquestion: "bad mix"',
+      expected: "needs exactly one of",
+    },
+    {
+      label: "scope on non-TTSR rule",
+      frontmatter: 'alwaysApply: true\nscope: "text"',
+      expected: "scope is only valid on TTSR rules",
+    },
+  ])("omp rule with $label fails validation without writing", ({ frontmatter, expected }) => {
+    const repo = fixtureRepo({ "rules/omp/bad.md": `---\n${frontmatter}\n---\nbody\n` });
+    const home = scratchDir("home");
+    const run = sync(repo, home);
+    expect(run.code).toBe(1);
+    expect(run.out).toContain(expected);
+    expect(readdirSync(home)).toEqual([]);
+  });
 });

@@ -22,7 +22,7 @@ type Origin = "shared" | Harness;
 type Activation =
   | { readonly kind: "always" }
   | { readonly kind: "paths"; readonly paths: readonly string[] }
-  | { readonly kind: "condition" };
+  | { readonly kind: "ttsr" };
 type Rule = {
   readonly name: string;
   readonly file: string;
@@ -125,27 +125,104 @@ const parseFrontmatterOf = (text: string): Parsed<Record<string, unknown>> => {
 
 const ALLOWED_KEYS: Readonly<Record<Origin, readonly string[]>> = {
   shared: ["description", "alwaysApply", "paths", "harnesses"],
-  omp: ["name", "description", "alwaysApply", "paths", "condition", "scope", "question", "agents"],
+  omp: [
+    "name",
+    "description",
+    "alwaysApply",
+    "paths",
+    "globs",
+    "condition",
+    "astCondition",
+    "question",
+    "scope",
+    "agents",
+    "interruptMode",
+    "repeatMode",
+  ],
   claude: ["description", "alwaysApply", "paths"],
   agy: ["description", "alwaysApply", "paths"],
 };
 
+const OMP_INTERRUPT_MODES = new Set(["never", "prose-only", "tool-only", "always"]);
+const OMP_REPEAT_MODES = new Set(["once", "after-gap", "always"]);
+const INLINE_FLAG_PREFIX = /^\(\?([ims]+)\)/;
+
+const isNonEmptyString = (value: unknown): value is string => typeof value === "string" && value.trim() !== "";
+const isNonEmptyStringList = (value: unknown): value is readonly string[] =>
+  isStringArray(value) && value.length > 0 && value.every((item) => item.trim() !== "");
+const asPatternList = (value: unknown): readonly string[] | undefined =>
+  isNonEmptyString(value) ? [value] : isNonEmptyStringList(value) ? value : undefined;
+
+const validateConditionRegex = (pattern: string): string | undefined => {
+  const match = INLINE_FLAG_PREFIX.exec(pattern);
+  const source = match === null ? pattern : pattern.slice(match[0].length);
+  const flags = match === null ? "" : [...new Set(match[1])].join("");
+  try {
+    new RegExp(source, flags);
+    return undefined;
+  } catch (error) {
+    return `invalid condition regex ${JSON.stringify(pattern)}: ${error instanceof Error ? error.message : String(error)}`;
+  }
+};
+
+const validateOmpExtras = (fm: Record<string, unknown>, isTtsr: boolean): string | undefined => {
+  if (fm.name !== undefined && !isNonEmptyString(fm.name)) return "name must be a non-empty string";
+  if (fm.agents !== undefined && asPatternList(fm.agents) === undefined) {
+    return "agents must be a non-empty string or a non-empty list of non-empty strings";
+  }
+  if (fm.globs !== undefined && !isNonEmptyStringList(fm.globs)) {
+    return "globs must be a non-empty list of non-empty strings";
+  }
+  if (fm.scope !== undefined) {
+    if (!isTtsr) return "scope is only valid on TTSR rules";
+    if (asPatternList(fm.scope) === undefined) return "scope must be a non-empty string or a non-empty list of non-empty strings";
+  }
+  if (fm.interruptMode !== undefined) {
+    if (!isTtsr) return "interruptMode is only valid on TTSR rules";
+    if (typeof fm.interruptMode !== "string" || !OMP_INTERRUPT_MODES.has(fm.interruptMode)) {
+      return "interruptMode must be one of never, prose-only, tool-only, always";
+    }
+  }
+  if (fm.repeatMode !== undefined) {
+    if (!isTtsr) return "repeatMode is only valid on TTSR rules";
+    if (typeof fm.repeatMode !== "string" || !OMP_REPEAT_MODES.has(fm.repeatMode)) {
+      return "repeatMode must be one of once, after-gap, always";
+    }
+  }
+  return undefined;
+};
+
 const parseActivation = (fm: Record<string, unknown>): Parsed<Activation> => {
-  const declared = ["alwaysApply", "paths", "condition"].filter((key) => fm[key] !== undefined);
-  if (declared.length !== 1) return { ok: false, error: "needs exactly one of alwaysApply: true, paths or condition" };
-  if (fm.alwaysApply !== undefined) {
+  const hasAlways = fm.alwaysApply !== undefined;
+  const hasPaths = fm.paths !== undefined;
+  const hasTtsr = fm.condition !== undefined || fm.astCondition !== undefined || fm.question !== undefined;
+  const kinds = [hasAlways, hasPaths, hasTtsr].filter(Boolean).length;
+  if (kinds !== 1) return { ok: false, error: "needs exactly one of alwaysApply: true, paths, or TTSR trigger (condition/astCondition/question)" };
+  if (hasAlways) {
     return fm.alwaysApply === true
       ? { ok: true, value: { kind: "always" } }
       : { ok: false, error: "alwaysApply must be true" };
   }
-  if (fm.paths !== undefined) {
+  if (hasPaths) {
     return isStringArray(fm.paths) && fm.paths.length > 0 && fm.paths.every((p) => p !== "")
       ? { ok: true, value: { kind: "paths", paths: fm.paths } }
       : { ok: false, error: "paths must be a non-empty list of non-empty strings" };
   }
-  return typeof fm.condition === "string" || isStringArray(fm.condition)
-    ? { ok: true, value: { kind: "condition" } }
-    : { ok: false, error: "condition must be a string or a list of strings" };
+  if (fm.condition !== undefined) {
+    const patterns = asPatternList(fm.condition);
+    if (patterns === undefined) return { ok: false, error: "condition must be a non-empty string or a non-empty list of non-empty strings" };
+    for (const pattern of patterns) {
+      const error = validateConditionRegex(pattern);
+      if (error !== undefined) return { ok: false, error };
+    }
+  }
+  if (fm.astCondition !== undefined && asPatternList(fm.astCondition) === undefined) {
+    return { ok: false, error: "astCondition must be a non-empty string or a non-empty list of non-empty strings" };
+  }
+  if (fm.question !== undefined && !isNonEmptyString(fm.question)) {
+    return { ok: false, error: "question must be a non-empty string" };
+  }
+  return { ok: true, value: { kind: "ttsr" } };
 };
 
 const parseHarnesses = (origin: Origin, value: unknown): Parsed<readonly Harness[]> => {
@@ -169,6 +246,10 @@ const parseRule = (file: string, origin: Origin): Rule | undefined => {
   if (description !== undefined && typeof description !== "string") return problem(`${file}: description must be a string`);
   const activation = parseActivation(fm.value);
   if (!activation.ok) return problem(`${file}: ${activation.error}`);
+  if (origin === "omp") {
+    const extraError = validateOmpExtras(fm.value, activation.value.kind === "ttsr");
+    if (extraError !== undefined) return problem(`${file}: ${extraError}`);
+  }
   const harnesses = parseHarnesses(origin, fm.value.harnesses);
   if (!harnesses.ok) return problem(`${file}: ${harnesses.error}`);
   return {
@@ -229,10 +310,11 @@ const renderNative = (rule: Rule, harness: Harness): string | undefined => {
       return sameStrings(fm.value.paths, rule.activation.paths)
         ? content
         : problem(`${rule.file}: rendered ${harness} rule does not parse to the source paths`);
-    case "condition":
-      return harness === "omp" && fm.value.condition !== undefined
+    case "ttsr":
+      return harness === "omp" &&
+        (fm.value.condition !== undefined || fm.value.astCondition !== undefined || fm.value.question !== undefined)
         ? content
-        : problem(`${rule.file}: condition rules render only for omp`);
+        : problem(`${rule.file}: TTSR rules render only for omp`);
   }
 };
 
@@ -252,8 +334,8 @@ const renderAgy = (rule: Rule): string | undefined => {
       head = ["trigger: glob", `globs: ${JSON.stringify(globs)}`];
       break;
     }
-    case "condition":
-      return problem(`${rule.file}: condition rules render only for omp`);
+    case "ttsr":
+      return problem(`${rule.file}: TTSR rules render only for omp`);
   }
   const content = `---\n${[...head, ...description].join("\n")}\n---\n${rule.body}`;
   const bytes = Buffer.byteLength(content, "utf8");

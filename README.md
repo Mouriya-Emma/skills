@@ -9,7 +9,7 @@
 | `skills/shared/<name>/` | 多个 harness 共用的 skill |
 | `skills/<harness>/<name>/` | 只属于一个 harness 的 skill，如 `skills/omp/windows`；AGY 变体专属的 skill 放 `skills/agy-<app\|cli\|acp>/` |
 | `rules/shared/<name>.md` | 各 harness 共用的 rule，frontmatter 写 `alwaysApply: true` 或 `paths`；只给部分 harness 时加单行 `harnesses: [omp, agy]` |
-| `rules/<harness>/<name>.md` | 只属于一个 harness 的 rule，不与 `rules/shared/` 重名；`rules/omp/` 另可用 omp 的 `condition` |
+| `rules/<harness>/<name>.md` | 只属于一个 harness 的 rule，不与 `rules/shared/` 重名；`rules/omp/` 另可用 omp TTSR 字段（`condition`、`astCondition`、`question`、`scope`、`globs`、`agents`、`interruptMode`、`repeatMode`） |
 | `harness/<harness>/manifest` | 暴露给该 harness 的 skill 名，每行一个；`harness/agy/manifest` 分 `[common]`、`[app]`、`[cli]`、`[acp]` 段 |
 | `harness/claude/CLAUDE.md` | Claude Code 的全局 memory |
 | `harness/agy/plugin.json` | AGY 插件 `agent-skills` 的元数据 |

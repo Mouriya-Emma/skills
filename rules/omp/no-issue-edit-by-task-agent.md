@@ -1,16 +1,15 @@
 ---
 name: no-issue-edit-by-task-agent
 description: "A subagent implementing or checking an issue must not edit that issue's body or results; report the problem to the session that dispatched it"
-condition: ["gh issue edit\\b", "issue edit [0-9]+ [^\"]*--body", "/repos/[^\"]*/issues/[0-9]+[^\"]*(-X|--method) (PATCH|POST)"]
-scope: ["tool:bash", "tool:exec_command"]
+condition: ["\\bgh\\s+issue\\s+edit\\b", "/repos/[^\"]*/issues/[0-9]+[^\"]*(-X|--method)\\s*(PATCH|POST)"]
+scope: ["tool:bash", "tool:eval"]
 agents: ["sub", "task:*", "flow:*", "dispatch-*", "fork:*", "reviewer"]
+repeatMode: "always"
 ---
 
-A subagent works on a slice of an issue that the session owns; it has no authority to change the issue. That covers its body, expected results, scene, scope, tested surface and the test tool it implies (for example replacing `ego-browser` with Playwright). It also covers posting revision comments that redefine results.
+Subagents have no authority to edit an issue's body, expected results, scope, surface or test tool, or to post revision comments redefining results.
 
-When a result looks infeasible or wrong:
-- Do not run `gh issue edit` or the GitHub API against the issue, and do not adapt the result to fit a test you can write.
-- Report to the session that dispatched you: the exact result, the evidence that it cannot be met as written, and the change you would propose.
-- Stop work on that result and keep doing the reachable work that still matches the issue as written.
-
-The issue's author revising the issue, and the delivering session handling a contract problem, follow `writing-issue` and `delivering-issues`; this rule does not apply to them.
+When a result is infeasible or wrong:
+- Do not run `gh issue edit` or mutate the issue via the GitHub API, and do not narrow the result to fit a weaker test.
+- Report the exact result, the evidence that it cannot be met as written, and the proposed change to the dispatching session.
+- Stop work on that result and finish all other reachable work that matches the issue as written.
