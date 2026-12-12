@@ -1,5 +1,6 @@
 ---
 alwaysApply: true
+harnesses: [claude, agy]
 ---
 
 # macOS 隐私授权与 Gatekeeper：本机工具
