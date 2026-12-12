@@ -2,7 +2,7 @@
 name: tern-omp-team
 description: >-
   模式 C 三层波次统帅架构（L1 AGY Coordinator → L2 AGY Swarm Workers → L3 独立 Tern OMP Sessions）：
-  并发 <= 4 配额、L2 模型档位选择、状态外化与 AGENTS.md 缓存保鲜、L1 分层异步看护与保活定时器、消息板静默纪律、
+  并发 <= 4 配额、L2 模型档位选择、状态外化与 TODO.md 完工即删、AGENTS.md 缓存保鲜、L1 分层异步看护与保活定时器、消息板静默纪律、
   波次收口与常驻 cron 巡检防膨胀、以及标准 L2 Worker Brief 模板。
 disable-model-invocation: true
 ---
@@ -20,10 +20,11 @@ disable-model-invocation: true
 
 ## 2. 长程治理纪律
 
-1. **状态外化与 `AGENTS.md` Prompt Cache 保鲜**
-   - 波次状态、任务账本与调研/验收产物一律外化到 `/tmp/<run>/`（`state/`、`prompts/`、`replies/`）或专用 `TODO.md`。
+1. **状态外化、`TODO.md` 完工即删与 `AGENTS.md` Prompt Cache 保鲜**
+   - 执行期的波次状态、任务账本与调研/验收产物一律外化到 `/tmp/<run>/`（`state/`、`prompts/`、`replies/`）或临时专用 `TODO.md`。
    - `AGENTS.md` 保持静态（最多在开局写一次 `<= 3` 行指针，或直接通过 `@prompt.md` 传入路径），**严禁在波次推进中反复修改 `AGENTS.md`** 以免击穿全员 Prompt Cache。
    - 并行 OMP 严禁同时写入同一份 `TODO.md`，由 L1 Coordinator 独占维护。
+   - **完工即删 `TODO.md`**：`TODO.md` 仅作执行期临时账本；**全部任务完全实现后必须立刻删除 `TODO.md`**（若开局曾在 `AGENTS.md` 写入指向它的临时指针，一并清理），**严禁将其作为未清理遗留留在仓库或工作区**。若存在剩余或后续待办事项，**只允许在最终汇报中口头描述**，禁止留存或改写进 `TODO.md`。
 
 2. **分层异步看护与 L1 缓存保活**
    - 所有 `tern-omp wait` 与 `answer … --then-wait` 全部封在 L2 Worker 内；**L1 Coordinator 严禁自己周期性跑 `tern ls`/`tern inspect` 重复盯盘，也严禁设置 `< 600s` 的高频或递减短定时器**（如 480s→420s→360s→300s）。
@@ -37,6 +38,7 @@ disable-model-invocation: true
 4. **波次收口、配额核验与常驻 `cron` 巡检防膨胀**
    - L2 验收通过并 `tern-omp stop <BLOCK> --kill-session` 后，在 `@coordinator [done]` 汇报中**必须附实测证据与含 `broker` 字段的 `stop` JSON 回执**。
    - L1 Coordinator 在波次收口或开下一波次前，执行 `tern-omp ls --state-dir /tmp/<run>/state` 核对 `active_count <= 4`、`orphan_broker_files` 为空且无僵尸窗格，随后用 `swarm{action: "kill"}` 回收已完工的 L2 Worker。
+   - **全任务最终收口**：所有波次与任务全部完全实现并验收后，L1 Coordinator **必须立刻删除 `TODO.md`**（并清理开局在 `AGENTS.md` 中添加的对应临时指针），确认仓库与工作区不残留 `TODO.md`；任何剩余或后续待办事项一律**只口头描述**，不留文档。
    - 常驻 `cron` 巡检先 `swarm{action: "status"}` 清理残留 worker，结合 `tern-omp ls` / `tern inspect --json` 判活；重度分析下放即用即销 Worker，多轮累积后提示用户 `/compact`。
 
 ## 3. 标准 L2 Worker Brief 模板（模式 C 直接抄用）
@@ -65,7 +67,7 @@ Coordinator 调用 `swarm{action: "add", name: "<worker-name>", model: "gemini-4
 
 【给 OMP 的任务契约（零内部干涉）】
 写 `/tmp/<run>/prompts/<task>.md` 时只交付外部目标与边界：
-1. 写清任务目标、工作目录与可改/禁改范围边界（共享 `TODO.md`、`AGENTS.md` 由 Coordinator 独占维护）、交付产物与验收标准。
+1. 写清任务目标、工作目录与可改/禁改范围边界（临时 `TODO.md` 与 `AGENTS.md` 由 Coordinator 独占维护并在全部任务完成后删除/清理，严禁私自新建或留存 `TODO.md`）、交付产物与验收标准。
 2. **严禁干涉 OMP 内部工具与执行策略**：不限制或禁用 `subagent_swarm`、子代理、`ask`、skills 或工作流。
 3. 要求完成后输出清晰总结（含变更文件、验证命令与结果）。
 
