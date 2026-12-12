@@ -1,5 +1,6 @@
 ---
 alwaysApply: true
+harnesses: [claude, agy]
 ---
 
 # OrbStack 共享资源与台账

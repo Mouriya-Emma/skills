@@ -1,5 +1,6 @@
 ---
 alwaysApply: true
+harnesses: [claude, agy]
 ---
 
 # 本机全局工具链由 mise 管理
