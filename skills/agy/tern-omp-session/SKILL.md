@@ -88,4 +88,4 @@ BLOCK=$(printf '%s' "$START_JSON" | python3 -c 'import json,sys; print(json.load
 6. **独立实跑验收铁律（不采信 OMP 自述）**
    OMP 返回 `done` 仅代表其自认为完成。必须亲自在目标 worktree/环境中实跑关键验证（`git status` / `git diff`、单元或集成测试、二进制版本输出、`gh pr view` checks 状态、服务健康检查），全部核实通过后才可收口。
 7. **收口清理与回执核验**
-   验收完毕立即 `tern-omp stop <BLOCK> --kill-session --state-dir <dir>`，核验 `{"ok": true}` 且 `broker` 已停（`alive: false` 且 `files_removed: true`，外部 Broker 为 `detached`），必要时用 `tern-omp ls --state-dir <dir>` 确认无僵尸窗格与 `orphan_broker_files`。
+   验收完毕立即 `tern-omp stop <BLOCK> --kill-session --state-dir <dir>`，核验 `{"ok": true}` 且 `broker` 已停（`alive: false` 且 `files_removed: true`，外部 Broker 为 `detached`），必要时用 `tern-omp ls --state-dir <dir>` 确认无僵尸窗格与 `orphan_broker_files`。全部任务完全实现后，若期间维护过 `TODO.md`，**必须立刻删除 `TODO.md`**（并清理 `AGENTS.md` 中为此写入的临时指针），禁止作为未清理遗留留在仓库或工作区；若有后续待办事项，**只允许口头描述**。
