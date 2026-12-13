@@ -1,11 +1,8 @@
 cf-tunnel
-delivering-issues
 devops
 dns-check
 fork-upstream-sync
 frontend-review
-gh-attachment
-gh-contract
 headless-auth
 homelab-trading
 iac-projects
@@ -16,7 +13,6 @@ km
 likec4
 local-cicd
 opend-client
-review-pr
 tern
 tern-orchestration
 test-audit
@@ -25,6 +21,3 @@ test-structural-contract
 test-trace-invariant
 testing
 windows
-writing-complex-issues
-writing-issue
-writing-pr
