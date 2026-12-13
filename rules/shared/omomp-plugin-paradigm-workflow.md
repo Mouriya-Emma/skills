@@ -37,7 +37,7 @@ paths:
 ## 文档
 
 - **用户文档：** 组件的用户文档就是仓库根目录的 README：英文 `README.md` 与中文 `README.zh-CN.md` 两份，开头有互相切换的语言行，逐节同步，各用自己的语言写，不逐句对译。
-- **README 的内容：** 列出组件的全部机制，相关的机制归在同一个加粗的组名下。每个机制一条，写明它做什么、在什么时机注入或触发，以及一个取自源码的真实实例（英文版是 Does / When / Example，中文版是 功能 / 时机 / 实例）。带演示视频或 GIF 的 README（omp-playbooks、omp-dispatch）保留原有结构。
+- **README 的内容：** 列出组件的全部机制，相关的机制归在同一个加粗的组名下。每个机制一条，写明它做什么、在什么时机注入或触发，以及一个取自源码的真实实例（英文版是 Does / When / Example，中文版是 功能 / 时机 / 实例）。带演示视频或 GIF 的 README（omp-playbooks）保留原有结构。
 - **README 之外的：** 模型运行时读取的 topic 正文、`AGENTS.md`、开发者文档（构建、CI、沙箱、fork 维护记录、设计与评测记录）和 `CHANGELOG.md`。
 
 ## 发布与 changelog
