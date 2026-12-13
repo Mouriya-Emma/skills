@@ -5,7 +5,7 @@ paths:
 
 # oh-my-omp 仓库的公共能力与开发范式（一：归属、公共代码、工具、语言与宿主 API）
 
-`~/Ext/code/omomp/` 下是 GitHub oh-my-omp org 的仓库：omp-config、各个 `omp-*` 插件（包括 omp-dispatch）、`omomp-site` 和 `shared`；org 的 `.github` 仓库只放组织主页，不放代码、workflow 或脚本。各仓库保持独立，安装后彼此没有运行时依赖：多个仓库都要用、行为必须一致的代码只在 `oh-my-omp/shared` 维护，各仓库提交它的副本（见“公共代码”）；其余公共能力靠下面这些约定保持一致。改其中任何一个仓库，都按本规则与 `omomp-plugin-paradigm-workflow` 规则（依赖、shell、文档、发布、缓存与验证）的约定写；碰到约定没覆盖的公共能力，先改这两条 rule，再写代码。
+`~/Ext/code/omomp/` 下是 GitHub oh-my-omp org 的仓库：omp-config、各个 `omp-*` 插件、`omomp-site` 和 `shared`；org 的 `.github` 仓库只放组织主页，不放代码、workflow 或脚本。各仓库保持独立，安装后彼此没有运行时依赖：多个仓库都要用、行为必须一致的代码只在 `oh-my-omp/shared` 维护，各仓库提交它的副本（见“公共代码”）；其余公共能力靠下面这些约定保持一致。改其中任何一个仓库，都按本规则与 `omomp-plugin-paradigm-workflow` 规则（依赖、shell、文档、发布、缓存与验证）的约定写；碰到约定没覆盖的公共能力，先改这两条 rule，再写代码。
 
 ## 归属
 
