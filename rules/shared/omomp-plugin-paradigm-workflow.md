@@ -71,8 +71,8 @@ omomp 体系就是 `~/Ext/code/omomp/` 下的仓库：omp-config 和各 `omp-*` 
 
 ## 验证
 
-- 改了 topic，要在真实 omp 里读一次 `help://<tool>` 和 `help://<tool>/<topic>`，确认指针行和正文。
-- 改了参数定义或工具说明，要在真实 omp 里看发给模型的结果：发一条消息后执行 `/dump`，打开它报告的 `omp-llm-request-*.json`。顶层工具看 `tools[]` 里该工具的 `parameters`：根是 `type: "object"`，任何层级都没有 `anyOf`/`oneOf`、类型数组、`additionalProperties` 为 schema 或 `true` 的对象，对象嵌套不超过两层，每个字段带 `description`。挂成 bash 命令的工具在真实 omp 里运行一次 `<tool> --help`，同时看快照 `systemPrompt`（或会话中途注册时的挂载通知）里的条目：系统提示里前 200 字已说清用途和需要读的 `help://` 地址，`--help` 里的 `Options` 每项都有清晰的类型与说明、没有退化成 `<JSON>` 的混合类型或冲突/保留字段告警。两者的工具说明和 topic 都不复述参数签名。
+- 改了 topic 或工具说明，要在真实 omp 里读一次 `help://<tool>` 和 `help://<tool>/<topic>`，确认说明末尾的索引与 `help://<tool>` 列出的 topic 一一对应，正文可读。
+- 改了参数定义或工具说明，要在真实 omp 里看发给模型的结果：发一条消息后执行 `/dump`，打开它报告的 `omp-llm-request-*.json`。顶层工具看 `tools[]` 里该工具的 `parameters`：根是 `type: "object"`，任何层级都没有 `anyOf`/`oneOf`、类型数组、`additionalProperties` 为 schema 或 `true` 的对象，对象嵌套不超过两层，每个字段带 `description`。挂成 bash 命令的工具在真实 omp 里运行一次 `<tool> --help`，同时看快照 `systemPrompt`（或会话中途注册时的挂载通知）里的条目：系统提示里的条目完整含有少于 100 字的正文，`--help` 里的 `Options` 每项都有清晰的类型与说明、没有退化成 `<JSON>` 的混合类型或冲突/保留字段告警。两者的工具说明和 topic 都不复述参数签名。
 - 改了语言解析，要跑 `omomp-plugin-paradigm` 规则“面向人的文字的语言”一节的测试向量，再在真实 omp 里触发一段面向人的文字。
 - 改了交给 shell 或 pane 的命令：在 Windows 真实 Tern 里从用户入口触发一次，pane shell 用 Windows PowerShell 5.1；带空格、单引号、双引号、反斜杠路径和结尾反斜杠的参数都要原样到达。macOS 上同样触发一次。
 - 改了发布 workflow 或 changelog 格式：手动触发一次 `workflow_dispatch`，确认 `## [Unreleased]` 为空时不发布；不为空时版本段、`package.json` 版本、tag、`release` 分支和 GitHub Release 正文一致。
