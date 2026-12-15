@@ -33,12 +33,14 @@ paths:
 - 把工具的详细调用说明放在 `pi.registerTool` 定义对象的 `docTopics: () => Readonly<Record<string, string>>` 上：key 是 topic 名（`[A-Za-z0-9_.-]+`），value 是 markdown 正文。宿主读 `help://<tool>`（列出 topic）和 `help://<tool>/<topic>`（读单篇正文）时调用它。
 - 宿主的 `ToolDefinition` 类型没有声明 `docTopics`，用交叉类型补上，例如 `ToolDefinition<typeof params> & { docTopics(): Readonly<Record<string, string>> }`，不用 `as` 或 `any`。参考 omp-ask-ng 的 `index.ts`（注册时的交叉类型）与 `src/description.ts`（`docTopics()`）。
 - `docTopics()` 只返回正文。topic 文件可以带 `title`/`when` 头，由插件自己解析；读取时才生成的 topic 写在函数里。
-- 工具说明开头保留一句话说清用途：不常用的插件工具（`loadMode` 省略或为 `"discoverable"`）在 bash 可用时挂成 bash 命令，系统提示里只保留说明的前 200 字，后面跟 ``… (full text: `<tool> --help`)``（`tools.commandDocs` 为 `catalog` 时只保留单行摘要，按需运行 `<tool> --help`）。挂成命令的工具应在前 200 字内写清用途和需要读的 `help://` 地址；完整说明的最后逐行列出 topic，每行写完整 URL：
+- **工具说明的长度（硬规矩）：** 工具说明只有正文和 topic 索引两部分。正文少于 100 个字符（按 Unicode 码点计，不含首尾空白），写清用途和何时用；放不下的内容一律写进 `docTopics` 的 topic。有 topic 时，正文后空一行接索引，索引之后不再有任何文字，每个 topic 列一行完整 URL：
 
   ```
   Topics — read the one a call needs before making it:
   - `help://<tool>/<topic>` — <何时读，一行>
   ```
+
+  `omompTool(…)` 在注册时检查说明，说明是 getter 时每次读取都检查：正文为空或超限、索引后另有文字、索引行指向别的工具、索引列出的 topic 与 `docTopics()` 的 key 不一一对应时抛错，插件随之加载失败。检查 workflow 的 `deps.ts gate` 里的 `tool-description` 门禁在 CI 里对能静态求出的说明（字面量、模板字符串、跨文件 `const`、`+`、数组字面量的 `.join(…)` 等）做同样的正文与索引检查；从数据表、宿主或外部来源拼出的说明只由注册时的检查兜住，这类工具改动后必须在真实 omp 里加载一次。说明里不嵌宿主或外部来源的长文本，它们放进 topic。不常用的插件工具（`loadMode` 省略或为 `"discoverable"`）在 bash 可用时挂成 bash 命令，系统提示里只保留说明的前 200 字（`tools.commandDocs` 为 `catalog` 时只保留单行摘要），正文因此总能完整出现。
 
 - 正文和调用指引里引用 topic 时写完整的 `help://<tool>/<topic>`；指引模型调用时，顶层工具直接写工具名，挂成命令的工具写 bash 命令形态（`<tool> <args>` 或 `<tool> --json '{…}'`），eval 场景写 `await tool.<tool>({…})`。`tool://` 只属于 omp-config 给宿主内置工具写的 topic，插件不用。
 
@@ -50,7 +52,7 @@ paths:
 - **工具说明：** 只写用途和何时用。
 - **topic：** 锁、生命周期、多步流程、返回值形状等跨字段、跨调用的说明。
 - 工具说明和 topic 都不用 `{a, b?}` 这类写法复述参数签名，也不写单个字段的含义、格式或默认值；这些只在字段说明里。返回值形状（如 `→ {block}`）不是参数签名，可以写。
-- **注册入口：** 插件交给宿主的每个工具定义都直接包在 `omompTool(...)` 里：`pi.registerTool(omompTool(定义))`；新会话的 `customTools` 写成数组字面量，每个元素都是 `omompTool(...)`。模型写成空值的参数在入口处按字段声明的类型当作没传，execute 不再自己判断空值。值被逐字写出或逐字匹配的字符串字段（终端输入、查找与替换的文本）在参数定义上用 `verbatim(...)` 包住该字段的 schema，声明为原样。检查 workflow 的 `deps.ts check` 发现不经入口交给宿主的工具定义时失败。实现：`oh-my-omp/shared` 的 `src/tool-entry.ts`，各仓库用它的副本（见“公共代码”）。
+- **注册入口：** 插件交给宿主的每个工具定义都直接包在 `omompTool(...)` 里：`pi.registerTool(omompTool(定义))`；新会话的 `customTools` 写成数组字面量，每个元素都是 `omompTool(...)`。模型写成空值的参数在入口处按字段声明的类型当作没传，execute 不再自己判断空值。值被逐字写出或逐字匹配的字符串字段（终端输入、查找与替换的文本）在参数定义上用 `verbatim(...)` 包住该字段的 schema，声明为原样。检查 workflow 的 `deps.ts gate` 发现不经入口交给宿主的工具定义时失败。实现：`oh-my-omp/shared` 的 `src/tool-entry.ts`，各仓库用它的副本（见“公共代码”）。
 - **形状：** 所有工具的参数定义都只用下面的形状，不论是否声明 `loadMode`：
   - 根是单个对象（`type: "object"`）。
   - 任何层级都没有对象联合（zod `z.union`/`z.discriminatedUnion` 的对象分支、TypeBox `Type.Union` 的对象分支）。一个参数或字段有多种形状时，写成一个对象：枚举字段（`op`、`action`、`kind`）选形状，其余字段可选，说明里写适用哪些取值。execute 入口再 parse 成判别联合，拒绝不属于该取值的字段和缺少的必填字段。未声明的键由宿主或共享注册入口在 execute 之前删除，工具的 execute 只需处理已声明的字段。
