@@ -74,7 +74,7 @@ jobs:
 | 镜像服务仓 | 同上 | `plan` → 共享 `check.yml@main` 的容器冒烟（GARM）；需要网格的仓再加探测 → `gate` | `check:pr` 跑测试与构建产物；`check` 加 `container-smoke` | `service` 由 `test` 证明；`gui` 等外部面另交 `ghc ev` |
 | IaC / Komodo workload 仓 | 同上 | `plan` → 声明/配置 lint 与校验 → `gate`；需要 mesh 的 GARM 任务在此 | `check:pr` 跑 lint/校验；`check` 跑完整校验 | `iac` / `agent-config` 属外部面，始终 `ghc ev`；`test` 仍产出但不替代外部面证据 |
 
-三类仓库都产出同一个 `test` 门禁；差异只在 `ci.yml` 的套件和 `mise` 任务的轻重。证明方式以 `gh-contract` 的证明分层为准：PR 有成功 `test` 时，可测试面由随 PR 入库、经真实入口运行的真实行为/集成测试证明；外部面（`gui`、`iac`、`agent-config`）始终要 `ghc ev` 记录；仓库没有 `test` 检查时全部结果都要 `ghc ev`。
+三类仓库都产出同一个 `test` 门禁；差异只在 `ci.yml` 的套件和 `mise` 任务的轻重。证明方式以 `landing-transit` 的证明分层为准：`test` 是中转 PR（中转分支 → `main`）的门禁，交付 PR 合入中转分支不看它；中转 PR 有成功 `test` 时，可测试面由随交付 PR 入库、经真实入口运行的真实行为/集成测试证明；外部面（`gui`、`iac`、`agent-config`）始终要在中转分支上采 `ghc ev` 记录；仓库没有 `test` 检查时全部结果都要 `ghc ev`。
 
 ## 仓库合并开关
 

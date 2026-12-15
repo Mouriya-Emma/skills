@@ -31,7 +31,7 @@ for f in ./evidence/screens/*.png; do
 done
 ```
 
-Before embedding, verify anonymous HTTP 200 with an image content type and view the returned image. An upload API success alone does not prove public rendering. Keep the URL with the evidence so a duplicate upload can reuse it. Use `writing-pr` for PR evidence placement; these externally hosted images do not require a repository SHA pin. Images committed to a repo still follow its SHA-pin rule.
+Before embedding, verify anonymous HTTP 200 with an image content type and view the returned image. An upload API success alone does not prove public rendering. Keep the URL with the evidence so a duplicate upload can reuse it. Use `landing-transit` for evidence placement; these externally hosted images do not require a repository SHA pin. Images committed to a repo still follow its SHA-pin rule.
 
 ## Authentication and dependencies
 

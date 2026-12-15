@@ -32,7 +32,7 @@ Keycloak is the reference case of an app that stays in IaC under the placement c
 1. Classify the consumer as human-facing or machine-facing.
 2. Establish its client ID, public URL, exact redirect URIs, web origins, required claims/groups/roles, and confidential/public-client requirements from the app contract.
 3. Implement the realm/client/mapper or compose-managed configuration in the owning OpenTofu workspace, using its issue/PR and apply boundaries.
-4. Verify the real browser login or token flow, claims, redirect, and resulting authenticated app behavior. API resource existence alone is not proof of an SSO integration. Put layered evidence in the PR via `writing-pr`.
+4. Verify the real browser login or token flow, claims, redirect, and resulting authenticated app behavior. API resource existence alone is not proof of an SSO integration. Collect layered evidence on the transit branch via `landing-transit`.
 
 Admin REST examples below are inspection, not an alternative persistent configuration path. Emergency/manual reconciliation requires explicit scope and authorization and must be reconciled to IaC.
 
