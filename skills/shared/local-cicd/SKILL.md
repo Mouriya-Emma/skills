@@ -43,7 +43,7 @@ Static lists in this skill are examples/patterns. Treat live GARM + current repo
 - `ci.yml`：只有 `push` 到 `main` 与 `'tree/**'`、每日 `schedule`、`workflow_dispatch`，禁止无分支过滤的 `on: push`。`plan` → 各套件 job → `gate`：`plan` 比较 `before..HEAD` 变更文件，纯文档跳过重型套件，未知或共享配置路径回退全量；`gate` 在被选套件任一非 `success` 时失败。
 - `mise.toml`：`check:pr` 是托管 runner 上的快门禁（测试、构建、策略自测）；`check` 是完整重检（本地与合入后，含容器冒烟等重型套件）。工具链由 `mise` 提供，workflow 不钉版本。
 - 运行位置：PR 门禁只上公网托管 runner；mesh/registry/GARM 套件放 `ci.yml`，需要 GARM 时用 `mouriya-devops/ci/.github/workflows/check.yml@main` 并传 `task`（保留托管 `parse` 闸门）。
-- 证明方式：PR 有成功 `test` 时，可测试面（`library`、`cli`、`service`、`data`）由随 PR 入库的真实行为/集成测试证明，不发 `ghc ev` 包；外部面（`gui`、`iac`、`agent-config`）始终要 `ghc ev`；仓库没有 `test` 检查时全部结果都要 `ghc ev`。
+- 证明方式：交付 PR 合入中转分支不看 `test`；中转 PR（`tree/**` → `main`）有成功 `test` 时，可测试面（`library`、`cli`、`service`、`data`）由随交付 PR 入库的真实行为/集成测试证明，不发 `ghc ev` 包；外部面（`gui`、`iac`、`agent-config`）始终要在中转分支上采 `ghc ev`；仓库没有 `test` 检查时全部结果都要 `ghc ev`。
 
 ## Decide the CI/CD shape by artifact type
 

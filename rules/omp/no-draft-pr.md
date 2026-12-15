@@ -15,4 +15,4 @@ repeatMode: "always"
 
 不要创建 draft PR（不要给 `gh pr create` 传 `--draft` / `-d`，也不要在 GitHub 工具里传 `draft: true`），也不要用 `gh pr ready --undo` 把已有 PR 退回 draft。
 
-- 直接创建普通 open PR，并按 `writing-pr` 填齐 closing keyword、实现说明与证明分层证据。
+- 直接创建普通 open PR：交付 PR 按 `writing-pr` 填齐 closing keyword 与实现说明，中转 PR 按 `landing-transit` 的模板。

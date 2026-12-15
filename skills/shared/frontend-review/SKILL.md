@@ -20,7 +20,7 @@ Review the changed surfaces, not the whole app unless requested. Prioritize comp
 
    Resolve the real endpoint and authentication first; do not guess them or expose credentials. A success status without the returned entity/state does not prove agreement.
 4. Exercise applicable boundaries: empty and max-length input, long text/special characters/Unicode/Markdown, rapid repeat actions, failed submission, conflicting edits in two tabs, back/forward, direct links, refresh mid-flow and cancel at each step. Observe whether data survives and partial resources are cleaned up. Use authorized test data; do not cause destructive production effects for a review.
-5. Report observed failures and passes with reproduction, expected versus actual UI/backend result, and evidence. Unexercised paths remain unverified. UI-change screenshots belong in the PR body under the `writing-pr` skill; use the `image-share` skill for durable images.
+5. Report observed failures and passes with reproduction, expected versus actual UI/backend result, and evidence. Unexercised paths remain unverified. UI-change evidence screenshots are collected on the transit branch under the `landing-transit` skill; use the `image-share` skill for durable images.
 
 ## Focused rules
 

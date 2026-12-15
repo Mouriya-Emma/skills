@@ -24,7 +24,7 @@ description: 在 Tern 终端中运行自动化测试、驱动控制协议、复�
 3. **只操作自己创建的对象：**
    普通配置下 `tern ls`、`tern inspect`、`tern send`、`tern capture`、`tern wait`、`tern process`、`tern browser` 连的就是用户正在使用的 session daemon，能看到用户全部会话。只对本次用 `tern new session|tab` / `tern split` 建出的 session、tab、block 执行写操作，并记录 `--json` 返回的精确 ID；用户原有的 pane 一律不碰。`tern new session` 建出的会话在用户窗口里是 `shown: false`，不会切走用户当前显示的会话。
 4. **采证前先冻结代码 HEAD：**
-   走 issue / PR 交付时，实现提交之后才启动 Tern 采集正式证据，且只为经 Tern 界面或会话观察到的外部面结果采集，`gui` 的截图与在 Tern 里运行的会话是典型情形；不是把 `gui`、`iac`、`agent-config` 三个面都交给 Tern：`iac` 是 OpenTofu 的 preview → apply → readback，`agent-config` 是加载本分支配置的 agent 会话（见 `writing-pr` skill「证据」与 `delivering-issues` skill）。采证前先提交实现，采证后开 PR 并按 `writing-pr` 发布；不要边改代码边手搓 Tern 采证，避免 HEAD 变化使整轮截图作废重采。
+   走 issue / PR 交付时，正式证据在交付 PR 全部合入中转分支、中转 PR 的 CI 转绿之后，在中转分支当前 HEAD 的检出上采集，且只为经 Tern 界面或会话观察到的外部面结果采集，`gui` 的截图与在 Tern 里运行的会话是典型情形；不是把 `gui`、`iac`、`agent-config` 三个面都交给 Tern：`iac` 是 OpenTofu 的 preview → apply → readback，`agent-config` 是加载中转分支配置的 agent 会话（见 `landing-transit` skill 的采证细则）。不要在交付 PR 上或边改代码边手搓 Tern 采证，避免中转分支 HEAD 变化使整轮截图作废重采。
 5. **用完立即退出并清理：**
    无头测试结束时执行 `tern ctl --control "$S" quit`，并等待 `tern serve` 进程退出；本次在 daemon 中建的会话用 `tern kill session <SESSION_ID>` 关闭，单个 block 用 `tern close <BLOCK>`；用 `tern plugin link` 接入的待测插件用 `tern plugin unlink <ID>` 撤下。不遗留后台 `tern serve`、多余会话或插件链接。
 

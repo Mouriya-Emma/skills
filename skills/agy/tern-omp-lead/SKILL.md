@@ -23,7 +23,7 @@ Tern 跨 harness 通用原语见 `tern-orchestration`，GUI/无头测试见 `ter
 | 角色 | 核心优势 | 承担职责 |
 |---|---|---|
 | **AGY（领导者 / 指挥部 / 独立验收官）** | Carbon 高阶跨仓架构规划、`writing-complex-issues` Issue 树设计、`swarm` 多路并发勘探与审查、`swarm_wait` + 后台 `run_command` + `schedule` 非阻塞长程看护 | 拆解目标与波次依赖、维护执行期外化清单、隔离派单与异步看护、独立实跑验收、统筹清理与汇总交付 |
-| **OMP（重装执行者 / 持久透明执行器）** | 单仓深度自治交付闭环（`delivering-issues`、`wt`、`ghc ev`、`ghc land`、TTSR 纠偏）；独立 Tern 会话（TSP 原生 surface + `.jsonl`），人类可切屏接管，中断可 `--restore` 续跑 | 在独立 repo 或 `git worktree` 中完成代码改造、测试采证、PR 创建修整与多阶段实现 |
+| **OMP（重装执行者 / 持久透明执行器）** | 单仓深度自治交付闭环（`delivering-issues`、`landing-transit`、`wt`、`ghc ev`、`ghc land`、TTSR 纠偏）；独立 Tern 会话（TSP 原生 surface + `.jsonl`），人类可切屏接管，中断可 `--restore` 续跑 | 在独立 repo 或 `git worktree` 中完成代码改造、测试采证、PR 创建修整与多阶段实现 |
 
 ## 第 0 步：四模式选型
 
@@ -32,7 +32,7 @@ Tern 跨 harness 通用原语见 `tern-orchestration`，GUI/无头测试见 `ter
 | 模式 | 拓扑 | 适用场景 | 交接契约与进入哪一层 |
 |---|---|---|---|
 | **模式 0：纯 AGY `swarm`（严禁碰 Tern）** | AGY Coordinator → Swarm Workers（`workspace: "share"`） | 单仓细粒度并行改码、全仓只读勘探、文档/规则更新、多路 `review-pr`（半小时内闭环） | 走 Swarm 消息板协作；不启动任何 Tern 会话，无需加载下层 skill |
-| **模式 A：Issue 树契约交接** | AGY 建 Issue 树 → 单 Tern OMP（`处理#<root>`） | 单仓重度 `delivering-issues` + `ghc ev` 标准交付，或人类在场把控大节点 | 交付通过 `ghc lint --tree` 的 Issue 树；需无人值守收尾时进 `../tern-omp-session/SKILL.md` 挂后台 `wait` 并接力 `review-pr` |
+| **模式 A：Issue 树契约交接** | AGY 建 Issue 树 → 单 Tern OMP（`处理#<root>`） | 单仓重度 `delivering-issues` + `landing-transit` 标准交付，或人类在场把控大节点 | 交付通过 `ghc lint --tree` 的 Issue 树；需无人值守收尾时进 `../tern-omp-session/SKILL.md` 挂后台 `wait` 并接力 `review-pr` |
 | **模式 B：单 AGY 直驱单 OMP** | 单 AGY → `tern-omp` → 1 个独立 Tern OMP | 单仓强顺序依赖的多阶段长任务（Stage 1→N），需保留 OMP 连续上下文但无需并发 | 进 `../tern-omp-session/SKILL.md` 投递完整 Spec 文件并异步看护 |
 | **模式 C：三层波次统帅架构** | L1 AGY Coordinator → L2 AGY Swarm Workers（1:1）→ L3 独立 Tern OMP Sessions | 跨仓、多波次、数小时或过夜无人值守大工程 | 并发上限 `<= 4` 路 OMP；进 `../tern-omp-team/SKILL.md` 统筹波次与派发 L2 Worker，单会话操作见 `../tern-omp-session/SKILL.md` |
 
