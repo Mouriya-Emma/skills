@@ -549,6 +549,37 @@ describe("omp TTSR rule matching", () => {
       text: "背景色 #123456，参见 [a.ts](file:///tmp/a.ts#L10-L20)。",
       expected: false,
     },
+    {
+      rule: "ssot-serve-lan-access",
+      label: "installed ssot serve",
+      source: "tool",
+      tool: "bash",
+      text: '{"command":"ssot serve design --reading strict"}',
+      expected: true,
+    },
+    {
+      rule: "ssot-serve-lan-access",
+      label: "ssot.ts serve from source",
+      source: "tool",
+      tool: "bash",
+      text: '{"command":"bun skills/ssot/scripts/ssot.ts serve /tmp/x/design"}',
+      expected: true,
+    },
+    {
+      rule: "ssot-serve-lan-access",
+      label: "other ssot subcommand excluded",
+      source: "tool",
+      tool: "bash",
+      text: '{"command":"ssot render design && ssot check design"}',
+      expected: false,
+    },
+    {
+      rule: "ssot-serve-lan-access",
+      label: "prose mention excluded",
+      source: "text",
+      text: "接下来运行 ssot serve 查看页面。",
+      expected: false,
+    },
   ];
 
   test.each(cases)("$rule: $label -> $expected", (c) => {
