@@ -1,5 +1,6 @@
 ---
 alwaysApply: true
+harnesses: [omp, claude]
 ---
 
 # GIT规范

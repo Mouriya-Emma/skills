@@ -1,5 +1,6 @@
 ---
 alwaysApply: true
+harnesses: [omp, claude]
 ---
 
 # 临时工作区只建在 /tmp
