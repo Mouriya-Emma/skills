@@ -9,6 +9,7 @@ description: "Global rules for Swarm parallel workspaces and model routing acros
 
 - 日常编排不要使用 `invoke_subagent`，应使用 `swarm`，并将任务拆分为细粒度、高并发的工作单元并行推进；Swarm worker 默认使用 `neon`（`gemini-4-neon-*`）。
 - 多 worker 并行写代码时，必须使用 `workspace: "share"`。
+- 任何 subagent（含 swarm worker 与 `invoke_subagent` 子代理）给出的报告都必须全量阅读，禁止只看摘要或截断跳读；采纳、引用或基于其继续决策前，必须回到对应文件、代码、日志或运行现场实地考察并核实其结论，禁止未经核实直接照搬。
 
 ## 模型职责分工
 
