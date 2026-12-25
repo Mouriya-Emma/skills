@@ -16,13 +16,14 @@ app 归 km 还是归 IaC，按 `personal-infra-routing` 规则的归属判据定
 
 个人基础设施只有一个 Core：`homelab`，在 homelab-app1 / VM 110（`http://homelab-app1.mouriya.lan:9120`）。VM 110 是 Tier 0 主机，不加入任何 Swarm；它的 Server `Local` 是随 Core 安装的 Periphery。
 
-| 部署目标 | 节点与 Server | 声明 `[[swarm]]` 的 workload repo |
-|---|---|---|
-| Swarm `homelab-swarm` | VM 111 `hl-crit-1`（manager，`tier=critical`，Server `hl-crit-1`）、VM 112 `hl-disp-1`（worker，`tier=disposable`，没有 Periphery） | `homelab-apps` |
-| Swarm `oracle-swarm` | Oracle A1 `oracle-a1`（东京，arm64，单节点 manager，Server `oracle-a1`） | `vctcn-edge` |
-| Swarm `vctcn-swarm` | OVH VM 186 `vctcn-crit-1`（单节点 manager，`tier=critical`，Server `vctcn-crit-1`） | `vctcn-edge` |
-| 单机 Server（Compose Stack） | `omv`（VM 101）、`trading-local`（VM 130 trading-agent）、`vctcn-registry`（OVH VM 182） | — |
+| 部署目标 | 节点与 Server |
+|---|---|
+| Swarm `homelab-swarm` | VM 111 `hl-crit-1`（manager，`tier=critical`，Server `hl-crit-1`）、VM 112 `hl-disp-1`（worker，`tier=disposable`，没有 Periphery） |
+| Swarm `oracle-swarm` | Oracle A1 `oracle-a1`（东京，arm64，单节点 manager，Server `oracle-a1`） |
+| Swarm `vctcn-swarm` | OVH VM 186 `vctcn-crit-1`（单节点 manager，`tier=critical`，Server `vctcn-crit-1`） |
+| 单机 Server（Compose Stack） | `omv`（VM 101）、`trading-local`（VM 130 trading-agent）、`vctcn-registry`（OVH VM 182） |
 
+- 三个 Swarm 的 `[[swarm]]` 和这些目标上的 Stack 都由 workload repo `mouriya-devops/komodo-apps`（本地 `/Users/mouriya/Ext/code/devops/komodo-apps`）声明；例外是自带 Stack 声明的源码 repo，如 `runner-canary`。
 - Swarm 节点都带 `node.labels.site`（`homelab`/`oracle`/`vctcn`）、`tier`（`critical`/`disposable`）、`arch`（`amd64`/`arm64`），Swarm Stack 按这些标签放置；节点、标签和 `gateway` overlay 归各站点的 IaC repo（`iac-projects`）。
 - 本机登记的全部连接以本 skill 目录下 `bin/list.sh` 的输出为准（`bash <skill-dir>/bin/list.sh`，`<skill-dir>` 是本 SKILL.md 所在目录）；除 `homelab` 外的条目是其他部署的 Core（见 `references/endpoints.md`）。每条命令以 `km -p <core>` 开头，没有"当前 Core"，也没有默认 Core。`km` 是本 skill 的 `bin/km`：它按连接清单经 `bao-exec` 从 OpenBao 取该 Core 的 API key，只在这一条命令的环境里有效；清单与安装见 `references/endpoints.md`。
 - Server、Swarm、Stack 的名字和 ID 只在本 Core 内有效，上表以 live 读为准。先列出再操作：`km -p homelab ls servers`、`km -p homelab ls swarms`、`km -p homelab ls stacks -a -f json`。
@@ -30,7 +31,7 @@ app 归 km 还是归 IaC，按 `personal-infra-routing` 规则的归属判据定
 
 ## 选预设
 
-新 Stack 从 `homelab-apps/presets/` 的模板起步（选择表在其 `README.md`），按顺序选第一个适用的：
+新 Stack 从 `komodo-apps/presets/` 的模板起步（选择表在其 `README.md`），按顺序选第一个适用的：
 
 | 预设 | 适用 | 部署平面 | 运行值 |
 |---|---|---|---|
@@ -44,7 +45,7 @@ app 归 km 还是归 IaC，按 `personal-infra-routing` 规则的归属判据定
 | 对象 | 声明者 | 改动入口 |
 |---|---|---|
 | Stack、compose | app 的 workload repo：`komodo/syncs/*.toml` + `stacks/<name>/compose.yaml` | 改 repo，push 后由 GitHub webhook 触发该 repo 的声明部署（见下文第 6 步） |
-| Komodo Swarm 资源（`[[swarm]]`） | 上表列出的 workload repo；其他 repo 的 Stack 按名字引用 | 同上 |
+| Komodo Swarm 资源（`[[swarm]]`） | `komodo-apps`；其他 repo 的 Stack 按名字引用 | 同上 |
 | app 的 secret / 运行值 | OpenBao 的 `kv/<owner>/<repo>/runtime`，字段名即 compose 引用的名字；`<owner>/<repo>` 是该 repo 的规范名 | 操作员的 `admin` token 写入（`bao kv patch … FIELD=-`，值走 stdin）；Stack 的 `compose_cmd_wrapper` 让 Periphery 在部署时用 `bao-exec` 取 |
 | workload repo 自己的 ResourceSync 对象 | 操作员以 `admin` 建一次；之后由该 repo 的 workflow 更新字段 | Komodo 2.3.4 里 `CreateResourceSync` 只允许 admin，CI service user 做不到；workflow 在 Sync 缺失时失败，需要时由操作员补建 |
 | workload repo 的 Procedure（声明部署、镜像发布部署）及其 `webhook_secret` | workload repo 的 workflow，经 API 注册，id 记在 repo 里；`webhook_secret` 取自该 repo 的 `ci` 组 | workflow；不写进 Sync TOML |
@@ -62,7 +63,7 @@ app 归 km 还是归 IaC，按 `personal-infra-routing` 规则的归属判据定
 ## 接入一个 app，或把 app 从 IaC 迁到 km
 
 1. 按归属判据过一遍：列出从空状态到声明功能可用、以及重建和升级时需要的每个动作。compose 外的动作能内置的，先改镜像、entrypoint 或 compose init（例如用 init 服务创建 bind 目录并 `chown`，用 entrypoint 从 env 落盘密钥文件）。再按上文「选预设」定部署平面。退役的服务不接入。
-2. 选 workload repo：拥有目标 Swarm 或 Server 的现有 repo，即 `homelab-apps`（`homelab-swarm`、`omv`）、`vctcn-edge`（`oracle-swarm`、`vctcn-swarm`、`vctcn-registry`）、`homelab-trading`（`trading-local`），或自带 Stack 的源码 repo（如 `runner-canary`）。源码 repo 不必是 workload repo：`mouriya-s-lab/paseo` 发布的镜像由 `homelab-apps` 部署。
+2. 选 workload repo：所有 Swarm 与单机 Server 上的 Stack 都放 `komodo-apps`，只有自带 Stack 的源码 repo（如 `runner-canary`）在自己的 repo 里声明。源码 repo 不必是 workload repo：`mouriya-s-lab/paseo` 发布的镜像由 `komodo-apps` 部署。
 3. 写 `stacks/<name>/compose.yaml` 和 `komodo/syncs/` 里的 `[[stack]]`，目标写 `swarm = "<swarm>"` 或 `server = "<server>"` 之一。私有镜像绑定 `registry_provider = "registry.237575.xyz"`：Swarm Stack 用只读的 `registry_account = "swarm-pull"`，Compose Stack 用 `registry_account = "sa-registry"`。容器要读的值写进 OpenBao 的 `kv/<owner>/<repo>/runtime`：Swarm Stack 的 compose 把它声明为 `external: true`、`name: ${BAO_SEC_<KEY>}` 的 secret，服务从 `/run/secrets` 读文件，只认环境变量的镜像经 `bao-exec sec2env` 启动；Compose Stack 的 compose 写 `${KEY}`，不写 `${KEY:?…}`（Komodo 另有不经 wrapper 的 compose 子命令，必填插值会让它们失败）。两种 Stack 的 `environment` 里都不出现这些键的 `[[KEY]]`。
 4. 每个引用 runtime 值的 Stack 都设 wrapper：
 
@@ -79,7 +80,7 @@ app 归 km 还是归 IaC，按 `personal-infra-routing` 规则的归属判据定
 
    Compose Stack：Komodo 2.3.4 的默认 include 只有 `up`。把 `config` 加进 include 会把插值后的值写进 `deployed_config` 与 Update 日志 —— 永远不要加。runtime 值由 Periphery 在部署时经 wrapper 读取，不经过 `.env`：Komodo 把 Stack `environment` 的条目写进 `/etc/komodo/stacks/<stack>/.env`，`config`/`pull` 不经 wrapper 且读这个文件，所以它可以含非机密字面值（如第 7 步的版本号），但不能含任何迁到 `runtime` 的键。`environment` 非空时每次部署整份重写这个文件；`environment` 为空时 Komodo 不碰已有的 `.env` 并继续把它交给 compose，迁移前由 `[[KEY]]` 写入的明文因此会一直留着。迁移后按键名核对每个 Stack 的 `.env`，清掉迁到 `runtime` 的键。
 5. workflow：在 `ci` 相关声明、workflow 本身或 Procedure 注册依赖的声明变化时运行；用 GitHub Actions OIDC 登录 OpenBao（`BAO_EXEC_AUTH=github-actions`、`BAO_EXEC_ROLE=ci-<owner>-<repo>`），经 `bao-exec` 读本 repo 的 `ci` 组与 `komodo-ci-homelab`，以 `.github/scripts/` 下的脚本运行同步逻辑：更新本 repo 的 ResourceSync 字段（含 `webhook_secret`；Sync 缺失时失败而不是创建）→ 经 API 注册本 repo 的 Procedure（Get→Create 或 Update→Get，读回 id 与字段）→ RunSync → 等终态。Procedure 不写进 Sync TOML：RunSync 会把 TOML 里省略的字段重置为默认值，workflow 写入的 `webhook_secret` 会被清空。CI 不写 Variable，也不解密任何文件。
-6. 声明部署 webhook：repo 的 push 事件指向 Core 公网 listener 上本 repo 的声明部署 Procedure `https://komodo-hook.237575.xyz/listener/github/procedure/<id>/main`，secret 等于该 Procedure 的 `webhook_secret`。Procedure 第一阶段 RunSync，第二阶段对每个 `deploy = true` 的 Stack 执行 `DeployStackIfChanged`；后者先刷新 Stack 的 repo 缓存再比较，所以只改 compose 或 `config_files` 的提交也会部署。实例是 `homelab-apps` 的 `sync-homelab-apps` 与 `vctcn-edge` 的 `sync-vctcn-edge`。push 直接指向 Sync listener `/listener/github/sync/<sync 名或 id>/sync` 只在该 repo 的部署变化全部落在 Sync TOML 字段上时够用（如版本写在 Stack `environment` 的 runner-canary）：RunSync 不刷新 Stack 的 repo 内容，只改 compose 或配置文件的提交得到 No Changes，不会部署。`komodo-hook.237575.xyz` 走共用的 `edge-cft` tunnel，边缘 Traefik 只把 `/listener/github/` 转给 VM 110 的 Core（入口归 IaC，见 `cf-tunnel`）；`*.mouriya.lan` 只在 mesh 内可解析，GitHub 送不到，不能用作 webhook 地址。
+6. 声明部署 webhook：repo 的 push 事件指向 Core 公网 listener 上本 repo 的声明部署 Procedure `https://komodo-hook.237575.xyz/listener/github/procedure/<id>/main`，secret 等于该 Procedure 的 `webhook_secret`。Procedure 第一阶段 RunSync，第二阶段对每个 `deploy = true` 的 Stack 执行 `DeployStackIfChanged`；后者先刷新 Stack 的 repo 缓存再比较，所以只改 compose 或 `config_files` 的提交也会部署。实例是 `komodo-apps` 的 `sync-komodo-apps`。push 直接指向 Sync listener `/listener/github/sync/<sync 名或 id>/sync` 只在该 repo 的部署变化全部落在 Sync TOML 字段上时够用（如版本写在 Stack `environment` 的 runner-canary）：RunSync 不刷新 Stack 的 repo 内容，只改 compose 或配置文件的提交得到 No Changes，不会部署。`komodo-hook.237575.xyz` 走共用的 `edge-cft` tunnel，边缘 Traefik 只把 `/listener/github/` 转给 VM 110 的 Core（入口归 IaC，见 `cf-tunnel`）；`*.mouriya.lan` 只在 mesh 内可解析，GitHub 送不到，不能用作 webhook 地址。
 7. 镜像发布：源码 CI 不持有 Komodo 凭据；不用 `auto_update`（私有镜像查 digest 不带 registry 账号）。Compose Stack 保持 `auto_pull = true`；Swarm Stack 每次 `DeployStack` 以 `docker stack deploy --with-registry-auth` 把 tag 解析成当前 digest，只有 digest 或 spec 变化的服务才更新，`auto_pull` 与 `run_build` 对它不起作用，镜像只从 registry 拉，不在宿主机上构建。
    - 源码 repo 与 workload repo 分离：源码发布 workflow 推完镜像（先推不可变 tag，再移动通道 tag）后，用自己的 `GITHUB_TOKEN`（`permissions: deployments: write`）创建 GitHub Deployment，`environment` 取 Stack 名，`ref` 取发布 commit SHA。源码 repo 上有一个只订阅 `deployment` 事件的 hook，指向 workload repo 注册的 Procedure `deploy-<stack>`：`/listener/github/procedure/<id>/__ANY__`。该 Procedure 只有一个 `DeployStack <stack>`，`webhook_secret` 专用、不与 Sync 或其他 Procedure 共用。listener 不区分事件类型，创建 hook 时的 ping 也会执行一次部署：先确认运行镜像等于通道 tag 当前 digest，再建 hook。
    - 源码 repo 即 workload repo：release workflow 推完镜像后，把精确版本作为字面值写进本 repo Sync TOML 中该 Stack 的 `environment`（compose 用该变量引用镜像 tag）并 push，由第 6 步的 push hook 部署。版本不放在 Komodo Variable。

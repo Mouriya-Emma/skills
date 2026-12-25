@@ -14,7 +14,7 @@ harnesses: [omp, claude]
 | **RiriAgent** | 个人账号 | AI agent 专用，日常操作的默认账号 |
 | **Mouriya-Emma** | 个人账号 | 操作员本人账号，非特殊情况不使用 |
 | **mouriya-s-lab** | org | — |
-| **mouriya-devops** | org | 私人 devops 基础设施，优先 IaC：IaC repo、CI 共用 workflow 与 action、runner 及其 canary |
+| **mouriya-devops** | org | 私人 devops 基础设施，优先 IaC：IaC repo、Komodo workload repo、CI 共用 workflow 与 action、runner 及其 canary |
 | **Pepgent** | org | AI4S 的 org |
 | **oh-my-omp** | org | — |
 
@@ -30,7 +30,7 @@ harnesses: [omp, claude]
 
 仓库不在上述子目录下时，创建仓库或 fork 前，若用户本轮未指定 owner，必须在正文列出「可选 owner」表的全部 owner 并等其选择；不预设默认值，不用提问工具。
 
-IaC 与 CI 基础设施仓库（OpenTofu/Ansible 工作区、CI 共用 workflow 与 action、runner 基础设施）归 **mouriya-devops**，所以放在 `devops/` 下。app 源码和 Komodo workload repo 不属于这一类。
+IaC 与 CI 基础设施仓库（OpenTofu/Ansible 工作区、CI 共用 workflow 与 action、runner 基础设施）和 Komodo workload repo（komodo-apps）归 **mouriya-devops**，所以放在 `devops/` 下。app 源码不属于这一类。
 
 ## 不考虑给上游提 issue
 

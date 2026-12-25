@@ -15,7 +15,7 @@ The default listing hides down Stacks. Resolve the exact Stack and its target fr
 - **`repo` empty, `file_contents` non-empty:** not repo-declared. Do not edit it as if it were the declaration, and do not create new Stacks of this shape. Its fix is moving the compose into a workload repo with its own ResourceSync (`../SKILL.md`).
 - **Neither shape is established:** inspect ownership before changing config. Do not guess which field wins.
 
-Keycloak stays in IaC under the placement criterion (post-deploy realm/client/user configuration); it is not a km Stack. Retired services are never deployed again; their down, stopped or unknown records do not authorize any deploy. Examples: `npm`, `mesh-forward`, `s3-ingress`, `garm-webhook-proxy` and `hub` (vctcn-edge) and `omp-dispatch-ingress` (homelab-apps), and every Stack on the Server records `ct171`, `vctcn-app1`, `vctcn-runner` and `vctcn-mail`, which have no reporting Periphery.
+Keycloak stays in IaC under the placement criterion (post-deploy realm/client/user configuration); it is not a km Stack. Retired services are never deployed again; their down, stopped or unknown records do not authorize any deploy. Examples: `npm`, `mesh-forward`, `s3-ingress`, `garm-webhook-proxy`, `hub` and `omp-dispatch-ingress`, and every Stack on the Server records `ct171`, `vctcn-app1`, `vctcn-runner` and `vctcn-mail`, which have no reporting Periphery.
 
 ## Choose the smallest action that meets the request
 

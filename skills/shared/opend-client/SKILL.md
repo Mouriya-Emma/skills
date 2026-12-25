@@ -1,6 +1,6 @@
 ---
 name: opend-client
-description: Connect to moomoo OpenD on VM 130 for quotes/klines/basicinfo; handle RSA InitConnect (required for non-loopback trade) and check sha error using the persisted PEM. Includes recorded market boundaries (TW unsupported). Client-side only; deployment, SMS, passwords, console, and restart policy belong to homelab-trading's opend skill.
+description: Connect to moomoo OpenD on VM 130 for quotes/klines/basicinfo; handle RSA InitConnect (required for non-loopback trade) and check sha error using the persisted PEM. Includes recorded market boundaries (TW unsupported). Client-side only; deployment, SMS, passwords, console, and restart policy belong to the opend skill in mouriya-devops/komodo-apps.
 disable-model-invocation: true
 ---
 
@@ -27,11 +27,11 @@ bash -c '</dev/tcp/trading-agent.mouriya.lan/11111 && echo OPEN || echo CLOSED'
 
 ## RSA handshake: required for trade, optional for quote
 
-The workload compose (`homelab-trading/stacks/opend/compose.yaml`) configures `encrypt_rsa_prikey` so OpenD refuses **unencrypted non-loopback trade** connections; quote-only connections may connect in plaintext (matching the official OpenD docs). Using `proto_encrypt` with the PEM on quote clients is still fine and keeps one client configuration. Do not retry `check sha error` by disabling encryption; check that the client uses the canonical key and matching SDK/server protocol configuration.
+The workload compose (`stacks/opend/compose.yaml` in `komodo-apps`) configures `encrypt_rsa_prikey` so OpenD refuses **unencrypted non-loopback trade** connections; quote-only connections may connect in plaintext (matching the official OpenD docs). Using `proto_encrypt` with the PEM on quote clients is still fine and keeps one client configuration. Do not retry `check sha error` by disabling encryption; check that the client uses the canonical key and matching SDK/server protocol configuration.
 
 ## RSA private key — persisted location
 
-Canonical key source: the `FUTU_RSA_PEM_B64` field of `kv/mouriya-s-lab/homelab-trading/runtime` — the single-line base64 form the OpenD entrypoint decodes. The recorded key is 1024-bit RSA; the intended local credential location is:
+Canonical key source: the `FUTU_RSA_PEM_B64` field of `kv/mouriya-devops/komodo-apps/runtime` — the single-line base64 form the OpenD entrypoint decodes. The recorded key is 1024-bit RSA; the intended local credential location is:
 
 ```
 ~/.config/futu/futu.pem    (mode 0400)
@@ -51,7 +51,7 @@ Reuse an existing usable key; mere file existence is not success. An empty or un
   trap "exit 1" HUP INT TERM
   # The field travels from bao-exec through the pipe into the staging file; it
   # never reaches argv, the terminal or a log.
-  bao-exec run --path kv/mouriya-s-lab/homelab-trading/runtime -- printenv FUTU_RSA_PEM_B64 \
+  bao-exec run --path kv/mouriya-devops/komodo-apps/runtime -- printenv FUTU_RSA_PEM_B64 \
     | base64 --decode > "$tmp"
   if [[ ! -s "$tmp" ]] || ! openssl pkey -in "$tmp" -passin pass: -check -noout >/dev/null 2>&1; then
     printf "OpenD key provisioning failed: extracted PEM is empty or invalid\n" >&2
@@ -68,9 +68,9 @@ This requires `bao-exec`, `base64` and `openssl`. Failed extraction or validatio
 
 `bao-exec` uses the workstation OpenBao identity (`BAO_ADDR`, `BAO_EXEC_AUTH=keycloak`, `~/.config/bao-exec/{client_id,client_secret}`, `BAO_EXEC_ROLE`). Check the existing local setup rather than assuming it is provisioned. A failed read is a credential-integration gap; do not request a pasted PEM.
 
-The PEM in `kv/mouriya-s-lab/homelab-trading/runtime` is the canonical copy. Any client host that needs to talk to opend reads it from there through `bao-exec`; do not copy the PEM into client repos.
+The PEM in `kv/mouriya-devops/komodo-apps/runtime` is the canonical copy. Any client host that needs to talk to opend reads it from there through `bao-exec`; do not copy the PEM into client repos.
 
-Rotation: write the new `FUTU_RSA_PEM_B64` with an `admin` token (`bao kv patch kv/mouriya-s-lab/homelab-trading/runtime FUTU_RSA_PEM_B64=-`, value on stdin), then redeploy the affected Stack: `km -p homelab x deploy-stack opend`. A KV write alone deploys nothing.
+Rotation: write the new `FUTU_RSA_PEM_B64` with an `admin` token (`bao kv patch kv/mouriya-devops/komodo-apps/runtime FUTU_RSA_PEM_B64=-`, value on stdin); the operator then redeploys the Stack with `km -p homelab x deploy-stack opend`. A KV write alone deploys nothing.
 
 ## Python client — minimal working snippet
 
@@ -140,7 +140,7 @@ TW, KR, EU venues, and IN are absent from this recorded protocol set; TW is not 
 - Server-side deployment, SMS first-run, MD5 password derivation,
   device whitelist persistence, `restart: "no"` rationale, telnet
   console ops on `:22222`, retry-via-`km` mechanics → all in
-  `mouriya-s-lab/homelab-trading::.claude/skills/opend/`.
+  `mouriya-devops/komodo-apps::.claude/skills/opend/`.
 - VM 130 lifecycle, mesh enrollment, DNS, registry → IaC repos via
   `iac-projects`.
 - Operating the stack remotely (deploy/restart/destroy/logs) →

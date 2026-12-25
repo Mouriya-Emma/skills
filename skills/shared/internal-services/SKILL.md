@@ -14,12 +14,12 @@ Never answer from a stored total. Recompute on each request; workload repos and 
 
 1. Read OpenTofu CT/VM declarations from the IaC repos.
 2. Read the homelab Core's Servers, Swarms, Stacks and ResourceSyncs (commands below). It is the only Komodo Core of the personal infrastructure and deploys to every site.
-3. Add the apps the IaC repos keep (Preset 4 Tier 0 in `homelab-apps/presets/4-tier0-iac-boundary.md`): DNS/DHCP, Step-CA, OpenBao, Pigsty, Keycloak, the Komodo Core and GARM. `pve-vctcn` `apps/dns` manages Cloudflare records and is not a service.
+3. Add the apps the IaC repos keep (Preset 4 Tier 0 in `komodo-apps/presets/4-tier0-iac-boundary.md`): DNS/DHCP, Step-CA, OpenBao, Pigsty, Keycloak, the Komodo Core and GARM. `pve-vctcn` `apps/dns` manages Cloudflare records and is not a service.
 4. State the timestamp, granularity, which inactive or retired items are excluded, and the concrete names behind the total.
 
 Count active top-level services, not backing containers. Do not count Postgres sidecars, registry `docker_auth`, the `edge-cft` `cloudflared` connector inside a Traefik Stack, edge-control's second service, init services, Komodo Periphery or CoreDNS/Unbound/Kea/dns-info sub-daemons as separate services. Count a Stack once regardless of how many Swarm services or tasks it runs.
 
-Retired services are reported in a separate “retired” list and never counted as active, even when their Stack records, Server records, volumes or disks remain. Retention does not imply a cleanup or recovery task. Disposable test stacks on `oracle-swarm` (`vctcn-edge` `ci-ephemeral/`) are not Komodo resources and not services.
+Retired services are reported in a separate “retired” list and never counted as active, even when their Stack records, Server records, volumes or disks remain. Retention does not imply a cleanup or recovery task. Disposable test stacks on `oracle-swarm` (`komodo-apps` `ci-ephemeral/`) are not Komodo resources and not services.
 
 ## Placement guide
 
@@ -27,11 +27,11 @@ Use this to locate declarations, not as proof a guest is running.
 
 ### homelab-tf
 
-DNS/DHCP (CT 312), Step-CA (CT 313), OpenBao node 1 (CT 315 `homelab-bao1`), the Pigsty replica (VM 140 `homelab-pg`), the homelab Komodo Core with its `Local` Server (VM 110 homelab-app1), the `homelab-swarm` nodes (VM 111 `hl-crit-1` manager, VM 112 `hl-disp-1` worker), and VM 130 trading-agent with the outbound Periphery of Server `trading-local`, whose Stacks come from `homelab-trading`. OMV (VM 101) is never managed by IaC (homelab-tf `nas/` is only a placeholder that keeps IaC from claiming it); it runs its own Periphery behind the Core's Server record `omv`, whose Stacks come from workload repos. Retired and stopped: VM 100 windows, VM 102 app01, and the trading Core on VM 130 (its containers removed, its volumes retained). Static CT/PVE identities come from `network/identities.yaml`; the guest list is homelab-tf `.claude/rules/topology.md`.
+DNS/DHCP (CT 312), Step-CA (CT 313), OpenBao node 1 (CT 315 `homelab-bao1`), the Pigsty replica (VM 140 `homelab-pg`), the homelab Komodo Core with its `Local` Server (VM 110 homelab-app1), the `homelab-swarm` nodes (VM 111 `hl-crit-1` manager, VM 112 `hl-disp-1` worker), and VM 130 trading-agent with the outbound Periphery of Server `trading-local`, whose only Stack `opend` is declared in `komodo-apps` and started only by the operator. OMV (VM 101) is never managed by IaC (homelab-tf `nas/` is only a placeholder that keeps IaC from claiming it); it runs its own Periphery behind the Core's Server record `omv`, whose Stacks come from workload repos. Retired and stopped: VM 100 windows, VM 102 app01, and the trading Core on VM 130 (its containers removed, its volumes retained). Static CT/PVE identities come from `network/identities.yaml`; the guest list is homelab-tf `.claude/rules/topology.md`.
 
 ### vctcn
 
-pve-vctcn declares the guests and the apps that stay in IaC; every other app is a Stack declared in `vctcn-edge`. Read current workspaces and live Stacks rather than a stored list:
+pve-vctcn declares the guests and the apps that stay in IaC; every other app is a Stack declared in `komodo-apps`. Read current workspaces and live Stacks rather than a stored list:
 
 - VM 180 `vctcn-app1`: Keycloak and its PostgreSQL (pve-vctcn `apps/vctcn-app1`), nothing from Komodo.
 - VM 181 `vctcn-runner`: the GARM controller with its `webhook-proxy` nginx and the resident LXD runners (pve-vctcn `apps/runner`). Overflow runners run as edge Incus instances on the operator's laptop and arm64 runners on `oracle-a1`; count GARM once and do not count those runner hosts as service hosts.
@@ -42,7 +42,7 @@ pve-vctcn declares the guests and the apps that stay in IaC; every other app is 
 
 ### oracle
 
-oracle-iac declares `oracle-a1` (Oracle Cloud Tokyo, arm64) with its Swarm baseline and outbound Periphery (Server `oracle-a1`). Its single-node `oracle-swarm` runs the `vctcn-edge` Stacks `oracle-traefik`, `edge-control` and `ovh-console`. The Pigsty etcd voter (`mouriya-devops/pigsty`) and the garm-edge arm64 Incus stack (`mouriya-devops/garm-edge-incus`) on the same host are platform components, not apps.
+oracle-iac declares `oracle-a1` (Oracle Cloud Tokyo, arm64) with its Swarm baseline and outbound Periphery (Server `oracle-a1`). Its single-node `oracle-swarm` runs the `komodo-apps` Stacks `oracle-traefik`, `edge-control` and `ovh-console`. The Pigsty etcd voter (`mouriya-devops/pigsty`) and the garm-edge arm64 Incus stack (`mouriya-devops/garm-edge-incus`) on the same host are platform components, not apps.
 
 ### Komodo Stacks
 
@@ -77,7 +77,7 @@ pve-vctcn (`/Users/mouriya/Ext/code/devops/pve-vctcn`): `AGENTS.md`, `apps/*/{ma
 
 oracle-iac (`/Users/mouriya/Ext/code/devops/oracle-iac`): `README.md`, `host/*.tf`.
 
-Workload repos (`homelab-apps`, `vctcn-edge`, `homelab-trading`, `runner-canary`, …): `komodo/syncs/*.toml`, `stacks/*/` and their `README.md`. A live Stack's `repo` field names its declaring repo, including ones missing from this list.
+Workload repos (`komodo-apps` at `/Users/mouriya/Ext/code/devops/komodo-apps`, `runner-canary`, …): `komodo/syncs/*.toml`, `stacks/*/` and their `README.md`. A live Stack's `repo` field names its declaring repo, including ones missing from this list.
 
 `homelab-tf/docs/iac-drift-investigation/*` is historical incident evidence, not current inventory; it may hold stale placement or sensitive details.
 

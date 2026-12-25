@@ -6,7 +6,7 @@ condition: [
   "(?m)^[ \\t]*/\\*(?![ \\t]*(?:eslint|biome|istanbul|v8|c8|@preserve|@license))",
   "(?m)^[ \\t]*#(?!!|\\[|!\\[|[ \\t]*(?:type:|noqa|pragma|pyright|ruff|mypy|fmt:|isort:))"
 ]
-question: "Does the added code contain explanatory comments rather than functional annotations (such as linter/type directives or special error-handling markers) in a non-devops repository? Answer no if this file is in an infrastructure/devops/IaC/CI repo (homelab-tf, pve-vctcn, homelab-apps, homelab-trading, etc.) or only has functional annotations."
+question: "Does the added code contain explanatory comments rather than functional annotations (such as linter/type directives or special error-handling markers) in a non-devops repository? Answer no if this file is in an infrastructure/devops/IaC/CI repo (homelab-tf, pve-vctcn, komodo-apps, etc.) or only has functional annotations."
 scope: [
   "tool:edit(*.{ts,tsx,js,jsx,mts,cts,mjs,cjs,rs,go,py,swift})",
   "tool:write(*.{ts,tsx,js,jsx,mts,cts,mjs,cjs,rs,go,py,swift})"

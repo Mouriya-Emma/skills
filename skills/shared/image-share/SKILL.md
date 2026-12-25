@@ -1,6 +1,6 @@
 ---
 name: image-share
-description: Upload local image evidence to img.237575.xyz for a public URL usable in GitHub PRs. The installed helper resolves auth from env or the vctcn-edge OpenBao path; callers supply the image path, not credentials. Not for non-image assets or permanent archival.
+description: Upload local image evidence to img.237575.xyz for a public URL usable in GitHub PRs. The installed helper resolves auth from env or the komodo-apps OpenBao path; callers supply the image path, not credentials. Not for non-image assets or permanent archival.
 ---
 
 # image-share
@@ -38,7 +38,7 @@ Before embedding, verify anonymous HTTP 200 with an image content type and view 
 The helper resolves the password in order:
 
 1. Nonempty `ZERO721_PASSWORD` in the environment.
-2. The `vctcn-edge` workload repo's OpenBao ops path: `bao-exec run --path kv/mouriya-s-lab/vctcn-edge/ops -- printenv VCTCN_EDGE_ZERO721_RUNTIME_PASSWORD`. That field is the retained admin's current login password; the repo's `VCTCN_EDGE_ZERO721_ADMIN_PASSWORD` only seeds an empty database and does not log in to the existing one. `bao-exec` uses the workstation OpenBao identity (`BAO_ADDR`, `BAO_EXEC_AUTH=keycloak`, `~/.config/bao-exec/{client_id,client_secret}`, `BAO_EXEC_ROLE`); the value stays inside `bao-exec` and the helper's pipe.
+2. The `komodo-apps` workload repo's OpenBao ops path: `bao-exec run --path kv/mouriya-devops/komodo-apps/ops -- printenv VCTCN_EDGE_ZERO721_RUNTIME_PASSWORD`. That field is the retained admin's current login password; the repo's `VCTCN_EDGE_ZERO721_ADMIN_PASSWORD` only seeds an empty database and does not log in to the existing one. `bao-exec` uses the workstation OpenBao identity (`BAO_ADDR`, `BAO_EXEC_AUTH=keycloak`, `~/.config/bao-exec/{client_id,client_secret}`, `BAO_EXEC_ROLE`); the value stays inside `bao-exec` and the helper's pipe.
 
 It does not use Keychain or prompt for credentials. Follow `credentials-from-owning-source`: read through `bao-exec` without exposing plaintext; do not ask the user to paste a password, print the value, or create a second secret store.
 
@@ -47,7 +47,7 @@ It does not use Keychain or prompt for credentials. Follow `credentials-from-own
 | `ZERO721_BASE_URL` | `https://img.237575.xyz` |
 | `ZERO721_EMAIL` | `mouriya@vctcn.local` |
 | `ZERO721_PASSWORD` | Explicit environment override from an authorized secret source |
-| `ZERO721_OPENBAO_PATH` | `kv/mouriya-s-lab/vctcn-edge/ops` |
+| `ZERO721_OPENBAO_PATH` | `kv/mouriya-devops/komodo-apps/ops` |
 
 All paths require `curl` and `jq`; the OpenBao path additionally requires `bao-exec` and a working workstation identity. A missing tool, unreadable path or failed login is a local integration failure, not a reason to hand-feed credentials.
 
@@ -59,7 +59,7 @@ The helper logs in per invocation with `POST /api/auth/login`, JSON `{name: <ema
 |---|---|
 | Missing/unreadable file | Correct the evidence path. The helper checks file readability, not whether bytes are an image. |
 | OpenBao/tooling failure | The helper exits non-zero naming `bao-exec` and the path. Check `BAO_ADDR`, the workstation identity, the path and its policies without printing the value. |
-| `login failed` | The credential the helper used is not the account's current password. The `zero721` Stack does not interpolate `VCTCN_EDGE_ZERO721_RUNTIME_PASSWORD`, so no Stack deployment changes it. Check the selected host/email, then confirm the password that account actually uses on the 0721 side and make `kv/mouriya-s-lab/vctcn-edge/ops` match it — write the value there with an `admin` token, value on stdin (`bao kv patch kv/mouriya-s-lab/vctcn-edge/ops VCTCN_EDGE_ZERO721_RUNTIME_PASSWORD=-`). The helper neither clears Keychain nor performs rotation. |
+| `login failed` | The credential the helper used is not the account's current password. The `zero721` Stack does not interpolate `VCTCN_EDGE_ZERO721_RUNTIME_PASSWORD`, so no Stack deployment changes it. Check the selected host/email, then confirm the password that account actually uses on the 0721 side and make `kv/mouriya-devops/komodo-apps/ops` match it — write the value there with an `admin` token, value on stdin (`bao kv patch kv/mouriya-devops/komodo-apps/ops VCTCN_EDGE_ZERO721_RUNTIME_PASSWORD=-`). The helper neither clears Keychain nor performs rotation. |
 | `already uploaded` | Reuse the saved URL. The error does not recover it. If genuinely new evidence is needed, capture it again; the helper's re-encode hint is not a guarantee against server-side deduplication. |
 | Other upload HTTP error | Inspect the diagnostic privately; do not capture stderr as the URL. A 413/size rejection is likely the image-size limit: 0721's default `upload.image_size_limit` is 8 MiB (Axum global 16 MiB; vctcn-traefik sets no body limit), but `Config.toml` persists in the Stack's volume `zero721_data` on `vctcn-crit-1` and may override it — shrink the image or check the live config. |
 | Public URL is 404/non-image or does not render | Do not claim evidence uploaded successfully; investigate delivery/rendering. |
@@ -68,9 +68,9 @@ Transcoding, deduplication, and key format are server behavior, not promises enf
 
 ## Service boundary
 
-This skill uploads evidence; it does not administer 0721. The 0721 deployment is the Komodo Swarm Stack `zero721` declared in `mouriya-s-lab/vctcn-edge` (`komodo/syncs/zero721.toml`, `stacks/zero721/`), running on `vctcn-swarm` (VM 186 `vctcn-crit-1`); change or debug it through `km -p homelab`. Two different value groups feed it:
+This skill uploads evidence; it does not administer 0721. The 0721 deployment is the Komodo Swarm Stack `zero721` declared in `mouriya-devops/komodo-apps` (`komodo/syncs/zero721.toml`, `stacks/zero721/`), running on `vctcn-swarm` (VM 186 `vctcn-crit-1`); change or debug it through `km -p homelab`. Two different value groups feed it:
 
-- This skill's login password is `VCTCN_EDGE_ZERO721_RUNTIME_PASSWORD` in `kv/mouriya-s-lab/vctcn-edge/ops`, read by the helper through `bao-exec`; the `zero721` Stack does not interpolate it.
-- The `zero721` Stack's own values (`VCTCN_EDGE_ZERO721_ADMIN_*`, `VCTCN_EDGE_ZERO721_JWT_SECRET`) are fields of `kv/mouriya-s-lab/vctcn-edge/runtime`, which the Stack's `bao-exec swarm-sync` wrapper turns into Swarm secrets at deploy time.
+- This skill's login password is `VCTCN_EDGE_ZERO721_RUNTIME_PASSWORD` in `kv/mouriya-devops/komodo-apps/ops`, read by the helper through `bao-exec`; the `zero721` Stack does not interpolate it.
+- The `zero721` Stack's own values (`VCTCN_EDGE_ZERO721_ADMIN_*`, `VCTCN_EDGE_ZERO721_JWT_SECRET`) are fields of `kv/mouriya-devops/komodo-apps/runtime`, which the Stack's `bao-exec swarm-sync` wrapper turns into Swarm secrets at deploy time.
 
 `img.237575.xyz` is routed to the Stack by vctcn-traefik from the service's labels in `stacks/zero721/compose.yaml`. VM, network and DNS changes go through `iac-projects`.

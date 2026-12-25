@@ -9,7 +9,7 @@ docker_auth accepts two accounts and signs a 900-second registry JWT with its RS
 | Username | Docker password | Granted actions | Primary caller |
 |---|---|---|---|
 | `sa-registry` | Keycloak access token minted via `client_credentials` (realm `registry`, client `registry`, `aud` includes `registry`) — never the client secret | `["pull", "push"]` | GARM CI build/push workflows, and the refreshed Komodo account of single-host Compose Stacks |
-| `swarm-pull` | Static high-entropy read-only token stored in OpenBao `kv/mouriya-s-lab/vctcn-edge/runtime` (`REGISTRY_SWARM_PULL_TOKEN`), mirrored to `kv/mouriya-devops/homelab-tf/ops` (`registry_swarm_pull_token`); empty value rejects all logins | `["pull"]` | Swarm Stacks: deploys and cross-period rescheduling pulls |
+| `swarm-pull` | Static high-entropy read-only token stored in OpenBao `kv/mouriya-devops/komodo-apps/runtime` (`REGISTRY_SWARM_PULL_TOKEN`), mirrored to `kv/mouriya-devops/homelab-tf/ops` (`registry_swarm_pull_token`); empty value rejects all logins | `["pull"]` | Swarm Stacks: deploys and cross-period rescheduling pulls |
 
 For `sa-registry`:
 
@@ -47,7 +47,7 @@ For a Swarm Stack the Core hands the account's token to the manager's Periphery,
 
 | Symptom | Meaning | Where to look |
 |---|---|---|
-| `unauthorized: Auth failed` at login or on a later push/pull | `sa-registry` Keycloak token rejected (expired, wrong secret, unsynced repo secret, or audience/introspection broken) or `swarm-pull` static token mismatch/unset | token age vs `expires-in`; `KEYCLOAK_REGISTRY_CLIENT_SECRET` sync or `REGISTRY_SWARM_PULL_TOKEN` parity between `vctcn-edge/runtime` and `homelab-tf/ops`; `docker service logs registry_docker_auth` on `vctcn-crit-1`; Keycloak `INTROSPECT_TOKEN_ERROR` |
+| `unauthorized: Auth failed` at login or on a later push/pull | `sa-registry` Keycloak token rejected (expired, wrong secret, unsynced repo secret, or audience/introspection broken) or `swarm-pull` static token mismatch/unset | token age vs `expires-in`; `KEYCLOAK_REGISTRY_CLIENT_SECRET` sync or `REGISTRY_SWARM_PULL_TOKEN` parity between `komodo-apps/runtime` and `homelab-tf/ops`; `docker service logs registry_docker_auth` on `vctcn-crit-1`; Keycloak `INTROSPECT_TOKEN_ERROR` |
 | `401 UNAUTHORIZED` / `denied` / `403` on push or unknown user | docker_auth ACL or username rejection (`sa-registry` grants `["pull", "push"]`; `swarm-pull` grants `["pull"]` only; no `delete`/`*`; other usernames return `401`) | username used at login (`swarm-pull` cannot push) and requested scope |
 | `connection reset by peer` / EOF / timeout to the registry IP | transport, not auth; login and token issuance already succeeded | runner kind and the peer it leaves through; the pinned or resolved address (`vctcn-crit-1`); the NetBird policy for `:443`; `docker service logs vctcn-traefik_traefik` on `vctcn-crit-1` |
 | Deploy pull fails, CI pull works | the Core's registry account, refresher (`sa-registry`), static token parity (`swarm-pull`), or the account the Stack binds for its plane | Core `DockerRegistryAccount`, refresher Action history, OpenBao token parity, Stack `registry_account` binding |

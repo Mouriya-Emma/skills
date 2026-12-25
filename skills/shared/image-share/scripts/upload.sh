@@ -4,9 +4,9 @@
 #
 # Auth is auto-resolved:
 #   1. $ZERO721_PASSWORD env var (highest priority, for explicit overrides)
-#   2. the vctcn-edge OpenBao ops path (the 0721 Stack's workload repo):
+#   2. the komodo-apps OpenBao ops path (the 0721 Stack's workload repo):
 #      VCTCN_EDGE_ZERO721_RUNTIME_PASSWORD, the retained admin's login password,
-#      read by bao-exec from kv/mouriya-s-lab/vctcn-edge/ops
+#      read by bao-exec from kv/mouriya-devops/komodo-apps/ops
 #
 # Exit code is the source of truth for success/failure. On success exactly one
 # line is written to stdout (the URL, or markdown form with -m). All diagnostics
@@ -16,7 +16,7 @@ set -euo pipefail
 
 BASE_URL="${ZERO721_BASE_URL:-https://img.237575.xyz}"
 EMAIL="${ZERO721_EMAIL:-mouriya@vctcn.local}"
-OPENBAO_PATH="${ZERO721_OPENBAO_PATH:-kv/mouriya-s-lab/vctcn-edge/ops}"
+OPENBAO_PATH="${ZERO721_OPENBAO_PATH:-kv/mouriya-devops/komodo-apps/ops}"
 PASSWORD_FIELD="VCTCN_EDGE_ZERO721_RUNTIME_PASSWORD"
 
 usage() {
@@ -31,9 +31,9 @@ Environment overrides:
   ZERO721_BASE_URL     default: https://img.237575.xyz
   ZERO721_EMAIL        default: mouriya@vctcn.local
   ZERO721_PASSWORD     explicit password override
-  ZERO721_OPENBAO_PATH default: kv/mouriya-s-lab/vctcn-edge/ops
+  ZERO721_OPENBAO_PATH default: kv/mouriya-devops/komodo-apps/ops
 
-Default auth comes from the vctcn-edge OpenBao ops path
+Default auth comes from the komodo-apps OpenBao ops path
 (VCTCN_EDGE_ZERO721_RUNTIME_PASSWORD) through bao-exec, using the
 workstation OpenBao identity (BAO_ADDR, BAO_EXEC_AUTH and its Keycloak
 client files). The password and the token reach their consumers only through a

@@ -13,8 +13,8 @@ disable-model-invocation: true
 | 对象 | 所在 | 改动方式 |
 |---|---|---|
 | `edge-cft` tunnel、它的 ingress、connector token output `edge_cft_tunnel_token`、橙云锚点 `edge-cft.237575.xyz`，以及 OpenTofu 声明的服务 CNAME（`runner-canary`、`paseo`、`s3`、`komodo-hook`、`omp-dispatch`） | `homelab-tf` 的 `cf-ingress` workspace（`cf-ingress/main.tf`） | homelab-tf 的 `iac-deploy` 流程：issue → 分支 → `make plan-cf-ingress` → `make apply-cf-ingress` → PR |
-| connector（`cloudflared tunnel run`），两个副本同用一个 token | `homelab-apps` 的 Swarm Stack `homelab-traefik`（`homelab-swarm`，hl-crit-1）与 `vctcn-edge` 的 Swarm Stack `oracle-traefik`（`oracle-swarm`，oracle-a1），各自与本站 Traefik 同在 `gateway` overlay | `km` skill 的流程；token 是两个 repo 的 OpenBao `kv/<owner>/<repo>/runtime` 字段 `EDGE_CFT_TUNNEL_TOKEN`，由 Stack 的 `bao-exec swarm-sync` 做成 Swarm secret，connector 经 `TUNNEL_TOKEN_FILE` 读文件 |
-| 主机的 Traefik 路由 | `homelab-swarm` 服务的 `traefik.*` 标签；Swarm 外回源写在 `homelab-apps` 的 `stacks/homelab-traefik/dynamic.yml`；其他站点的服务由 `vctcn-edge` 的 edge-control 生成 oracle-traefik 的路由 | 对应 workload repo，经 `km` 部署 |
+| connector（`cloudflared tunnel run`），两个副本同用一个 token | `komodo-apps` 的 Swarm Stack `homelab-traefik`（`homelab-swarm`，hl-crit-1）与 `oracle-traefik`（`oracle-swarm`，oracle-a1），各自与本站 Traefik 同在 `gateway` overlay | `km` skill 的流程；token 是 OpenBao `kv/mouriya-devops/komodo-apps/runtime` 的字段 `EDGE_CFT_TUNNEL_TOKEN`，由两个 Stack 各自的 `bao-exec swarm-sync` 做成 Swarm secret，connector 经 `TUNNEL_TOKEN_FILE` 读文件 |
+| 主机的 Traefik 路由 | `homelab-swarm` 服务的 `traefik.*` 标签；Swarm 外回源写在 `komodo-apps` 的 `stacks/homelab-traefik/dynamic.yml`；其他站点的服务由 `komodo-apps` 的 edge-control 生成 oracle-traefik 的路由 | 对应 workload repo，经 `km` 部署 |
 | 新主机的业务 CNAME | edge-control 按服务声明自动写到锚点，带 `managed-by=edge-control` 注释；它不改没有该注释的记录 | 不手工改 |
 | `237575.xyz` 的其他记录（apex、wildcard、MX、锚点 `edge-ovh`/`edge-oracle` 等） | `pve-vctcn/apps/dns` | 不在本 skill 范围 |
 
@@ -35,7 +35,7 @@ disable-model-invocation: true
 ## 修改、换 token 与退役
 
 - 改 `edge-cft` 主机的回源或 path：只改对应 workload repo 的 Traefik 路由或服务标签，`cf-ingress` 不动。
-- 换 `edge-cft` token：用 `admin` 把同一个新值写进 `kv/mouriya-s-lab/homelab-apps/runtime` 与 `kv/mouriya-s-lab/vctcn-edge/runtime` 的 `EDGE_CFT_TUNNEL_TOKEN`，再对 `homelab-traefik` 与 `oracle-traefik` 各执行 `km -p homelab x deploy-stack <name>`；OpenBao 写入本身不触发部署。
+- 换 `edge-cft` token：用 `admin` 把新值写进 `kv/mouriya-devops/komodo-apps/runtime` 的 `EDGE_CFT_TUNNEL_TOKEN`，再对 `homelab-traefik` 与 `oracle-traefik` 各执行 `km -p homelab x deploy-stack <name>`；OpenBao 写入本身不触发部署。
 - 撤下一个 `edge-cft` 主机：删掉它的路由或标签；edge-control 删除自己写的 CNAME。OpenTofu 声明的那五个主机由 `cf-ingress` 删除记录。
 - 专属 tunnel 换 connector 位置：先让新位置的 connector 上线，再停旧的，最后改回源。
 - 专属 tunnel 退役或并入 `edge-cft`：先让两个边缘 Traefik 都路由该主机并把 CNAME 指向 `edge-cft`，再在 `cf-ingress` 用 `removed { lifecycle { destroy = false } }` 让 state 忘掉 tunnel 与 config，不删除 Cloudflare 上的对象；connector Stack 按 workload repo 的退役流程停掉。

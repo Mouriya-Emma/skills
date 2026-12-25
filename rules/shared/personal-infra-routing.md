@@ -4,7 +4,7 @@ alwaysApply: true
 
 # 个人基础设施：app 归属与 skill 路由
 
-适用于 homelab-tf、pve-vctcn、oracle-iac、workload repo（homelab-apps、vctcn-edge、homelab-trading 等）及其上运行的 app、VM/CT、网络和 CI/CD；不适用于普通编程或第三方库。
+适用于 homelab-tf、pve-vctcn、oracle-iac、workload repo（komodo-apps、runner-canary 等）及其上运行的 app、VM/CT、网络和 CI/CD；不适用于普通编程或第三方库。
 
 ## app 归属判据
 

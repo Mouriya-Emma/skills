@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 # iac-projects：IaC repo 路标
 
-IaC 只管机器和平台：VM/CT 生命周期、磁盘、网卡、主机基线（含 Docker 引擎、主机 DNS 与 mesh）、Swarm 节点与节点标签和 `gateway` overlay、网络与 DNS、NetBird 分组与访问策略、公网入口对象、根信任、Komodo Core 与 Periphery 的安装，以及按 `personal-infra-routing` 规则的归属判据必须留在 IaC 的 app（`homelab-apps/presets/4-tier0-iac-boundary.md` 的 Tier 0：DNS、Step-CA、OpenBao、Pigsty、Keycloak、Komodo Core、GARM）。其余 app 归 km（`km` skill），不在 IaC 里声明。
+IaC 只管机器和平台：VM/CT 生命周期、磁盘、网卡、主机基线（含 Docker 引擎、主机 DNS 与 mesh）、Swarm 节点与节点标签和 `gateway` overlay、网络与 DNS、NetBird 分组与访问策略、公网入口对象、根信任、Komodo Core 与 Periphery 的安装，以及按 `personal-infra-routing` 规则的归属判据必须留在 IaC 的 app（`komodo-apps/presets/4-tier0-iac-boundary.md` 的 Tier 0：DNS、Step-CA、OpenBao、Pigsty、Keycloak、Komodo Core、GARM）。其余 app 归 km（`km` skill），不在 IaC 里声明。
 
 本 skill 只是路标。定位到 repo 后先读它的 `AGENTS.md`，跟着它指向的 rules/skills 走；记忆与 repo 现行文档冲突时以文档为准。
 
