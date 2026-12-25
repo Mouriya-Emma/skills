@@ -35,7 +35,7 @@ pve-vctcn declares the guests and the apps that stay in IaC; every other app is 
 
 - VM 180 `vctcn-app1`: Keycloak and its PostgreSQL (pve-vctcn `apps/vctcn-app1`), nothing from Komodo.
 - VM 181 `vctcn-runner`: the GARM controller with its `webhook-proxy` nginx and the resident LXD runners (pve-vctcn `apps/runner`). Overflow runners run as edge Incus instances on the operator's laptop and arm64 runners on `oracle-a1`; count GARM once and do not count those runner hosts as service hosts.
-- VM 182 `vctcn-registry`: the Compose Stacks on Server `vctcn-registry` (`xray-server`, `3proxy`). pve-vctcn `apps/registry` holds the VM, its Periphery and DNAT, the Keycloak `registry` realm and the signing keypair, not an app.
+- VM 182 `vctcn-registry`: the Compose Stacks on Server `vctcn-registry` (`xray-server`, `3proxy`, `wireguard`). pve-vctcn `apps/registry` holds the VM, its Periphery and DNAT, the Keycloak `registry` realm and the signing keypair, not an app.
 - VM 184 `vctcn-pg` (Pigsty primary) and VM 185 `vctcn-bao1` (OpenBao node 2).
 - VM 186 `vctcn-crit-1`: the single-node `vctcn-swarm` and its Stacks (`vctcn-traefik`, `vctcn-discovery`, `registry`, `github-agent-router`, `github-automation`, `zero721`).
 - Retired: VM 183 `vctcn-mail` (pve-vctcn#406) and CT 171 NPM (pve-vctcn#434), both stopped with their disks retained. The Server records `ct171`, `vctcn-app1`, `vctcn-runner` and `vctcn-mail` stay on the Core without a reporting Periphery; their Stack records are retired.
