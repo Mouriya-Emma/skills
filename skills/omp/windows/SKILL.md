@@ -8,7 +8,7 @@ description: Use for the Windows test machine g16pro — reaching it (NetBird, L
 g16pro 是用户自己日常使用的实体机（Windows 11 23H2，build 22631，简体中文系统，RTX 4060 Laptop + Intel UHD），兼作 omp、Tern 和 omomp 插件的 Windows 测试机。它不是无人值守的测试 VM：用户的 omp、Tern、浏览器和数据都在这台机器上，用户也会坐在机器前或经 Apollo/Parsec 串流使用桌面。由此有两条硬约束：
 
 - 测试写下的一切都在 `D:\omp-test` 里，测试程序一律经 `omptest` 启动（见下文），测完用 `omptest clean` 清掉。
-- 不碰用户自己的东西：`C:\Users\Mouriya\.omp`、`%APPDATA%\Tern`、`%LOCALAPPDATA%\Tern`、用户的 Tern 窗口与守护进程（管道 `\\.\pipe\tern-Mouriya-admin`）、Scoop 装的程序及其 `persist` 目录、系统设置。不安装、升级或卸载用户的工具，不运行 `tern register`、`omp update`、`scoop`/`winget` 安装命令；不结束不是自己启动的进程。
+- 不碰用户自己的东西：`C:\Users\Mouriya\.omp`、`%APPDATA%\Tern`、`%LOCALAPPDATA%\Tern`、用户的 Tern 窗口与守护进程（管道 `\\.\pipe\tern-Mouriya-admin`）、Scoop 装的程序及其 `persist` 目录、系统设置。不安装、升级或卸载用户的工具，不运行 `tern register`、`omp update`、`scoop`/`winget` 安装命令；不结束不是自己启动的进程。唯一的例外是 omp：沙箱里每次启动 omp 都会先经 Scoop 升级用户的 `oh-my-pi`（见「测试沙箱」）。
 
 | | |
 |---|---|
@@ -28,15 +28,15 @@ g16pro 是用户自己日常使用的实体机（Windows 11 23H2，build 22631�
 
 - ssh 用 `~/.ssh/dev-dai` 登录 `mouriya`。远端默认 shell 是 `cmd.exe`（`HKLM:\SOFTWARE\OpenSSH\DefaultShell` 未设置；这是用户的机器，不改它）。UAC 关闭（`EnableLUA=0`），ssh 会话（会话 0）是高完整性级别。
 - 不自动登录：用户自己登录桌面会话 1。用户没登录时没有桌面，windows-mcp 也不在运行。
-- 用户的工具由 Scoop 装在 `D:\Applications\Scoop`（git 与 Git Bash、python、uv、bun、omp），Tern 按用户安装在 `%LOCALAPPDATA%\Programs\Tern`。测试读用这些程序，不改它们。
+- 用户的工具由 Scoop 装在 `D:\Applications\Scoop`（git 与 Git Bash、python、uv、bun、omp），Tern 按用户安装在 `%LOCALAPPDATA%\Programs\Tern`。测试读用这些程序，除启动 omp 前升级 `oh-my-pi` 外不改它们。
 - 接通交流电时显示器与睡眠都不超时；用电池时显示器 3 分钟后关闭。这是用户的电源设置，不改；显示器关着时截图停在旧画面。
 
 ## 测试沙箱 `D:\omp-test`
 
 | 路径 | 内容 | 生命周期 |
 |---|---|---|
-| `D:\omp-test\bin` | `omptest.cmd`/`omptest.ps1`、Tern pane 的 shell `pane\powershell.exe`、`sweep.ps1` | 长期 |
-| `D:\omp-test\home` | 测试用的 `HOME`/`USERPROFILE`：`.omp`（配置、凭据、插件）、`.bun`、`bin`（omp 的 Scoop shim 副本、`sqlite3.exe`、`omp-light`） | 长期 |
+| `D:\omp-test\bin` | `omptest.cmd`/`omptest.ps1`、omp 启动器源码 `omp\omp.ts`、升级脚本 `omp-upgrade.ps1`、Tern pane 的 shell `pane\powershell.exe`、`sweep.ps1` | 长期 |
+| `D:\omp-test\home` | 测试用的 `HOME`/`USERPROFILE`：`.omp`（配置、凭据、插件）、`.bun`、`bin`（omp 启动器 `omp.exe`、`sqlite3.exe`、`omp-light`） | 长期 |
 | `D:\omp-test\src` | 测试用的源码检出（如 `omp-config`） | 长期 |
 | `D:\omp-test\runs\<name>` | 一次测试：`work`（工作目录）、`tmp`、`appdata\Roaming`、`appdata\Local`、`tern`（Tern 配置、日志、控制端点）、`sessions`（omp 会话）、`pids.txt` | 测完 `omptest clean <name>` 删除 |
 
@@ -52,6 +52,7 @@ D:\omp-test\bin\omptest pane  [program [args...]]          在这次运行的 Te
 ```
 
 - 环境：`HOME`/`USERPROFILE` 指向 `D:\omp-test\home`；`APPDATA`、`LOCALAPPDATA`、`TEMP`/`TMP`、`TERN_CONFIG_DIR`、`TERN_DAEMON_SOCKET`（`\\.\pipe\omptest-<name>`）、`STENCIL_LOG_DIR`、`PI_CODING_AGENT_SESSION_DIR` 指向 `runs\<name>`；用户环境里指向 Scoop `persist` 的 `BUN_INSTALL*`、`UV_*`、`CARGO_HOME` 改指 `D:\omp-test\home`；PATH 取 machine 加 user，前面加 `D:\omp-test\home\bin`、`.local\bin`、`.bun\bin`；继承来的 MSYS、`TERN_*`、`STENCIL_*`、`PI_*`、`OMP_*` 变量清掉。
+- 沙箱 PATH 上的 `omp` 是启动器 `D:\omp-test\home\bin\omp.exe`：它先运行 `omp-upgrade.ps1`（在用户环境里更新 Scoop 的 `main` bucket，执行 `scoop update oh-my-pi`，再核对已装版本等于 bucket 里的最新版），成功后启动 Scoop 的 omp。升级失败时它打印原因并退出 1，不启动 omp。Scoop 在该 omp 有进程运行时不替换它，所以出新版时要等这些进程结束；不为此结束用户的 omp，向用户报告。会话内部再启动的 omp 不重复升级。
 - `D:\omp-test\home\bin` 排在 PATH 最前，是因为 omp-config 的更新器会把 `omp-light` 写到 PATH 上 `omp` 所在的目录；放在这里，它写进沙箱而不是 Scoop 的 `shims`。
 - Tern 给每个 pane 重建用户的登录环境（`USERPROFILE`、`APPDATA`、`TEMP` 回到 `C:\Users\Mouriya`，只保留 `TERN_*`）。所以 `omptest tern` 在运行的 `tern\settings.json` 里把 `shell` 设为 `D:\omp-test\bin\pane\powershell.exe`、`start_folder` 设为 `work`。这个程序名让 Tern 按 PowerShell 的规则给 pane 的命令行加引号，和用户自己的 Tern 一样；它执行 `omptest pane --powershell`：按 `TERN_CONFIG_DIR` 认出所属运行，把每次调用的参数追加到 `runs\<name>\pane-args.log`，重新进入沙箱环境后起 Windows PowerShell 5.1，带 `-c <命令行>` 时就在这个 PowerShell 里执行该行。用 `tern new … -- <命令>` 直接起程序的 pane 不经过 shell 设置，命令要写成 `D:\omp-test\bin\omptest pane <程序> [参数…]`。
 - 操作这次运行的 Tern 时，`tern.com` 也经 `omptest run <name> tern.com …` 调用，才会连到 `\\.\pipe\omptest-<name>`；直接跑 `tern.com` 连的是用户自己的 Tern。
